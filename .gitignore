@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+.env
+.env.*
+*.pem
+*.key
+.credentials.json
+auth.json
+settings.json
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

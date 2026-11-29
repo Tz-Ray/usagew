@@ -1,0 +1,255 @@
+"""Unit tests for usagew. Synthetic data only. Run: python3 -m unittest discover -s tests"""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "usagew"))
+
+import collector as C  # noqa: E402
+import statusline_tap as T  # noqa: E402
+
+FUTURE = time.time() + 3 * 86400
+
+
+def iso(ts):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+class ParseTs(unittest.TestCase):
+    def test_formats(self):
+        self.assertAlmostEqual(C.parse_ts("2030-01-01T00:00:00Z"), 1893456000.0)
+        self.assertAlmostEqual(C.parse_ts("2030-01-01T00:00:00.131928+00:00"), 1893456000.131928, places=5)
+        self.assertAlmostEqual(C.parse_ts("2030-01-01T00:00:00.94036853Z"), 1893456000.940368, places=5)
+        self.assertAlmostEqual(C.parse_ts("2030-01-01T00:00:00.5Z"), 1893456000.5)
+        self.assertEqual(C.parse_ts(1893456000), 1893456000.0)
+        self.assertEqual(C.parse_ts(1893456000000), 1893456000.0)
+        self.assertEqual(C.parse_ts("1893456000"), 1893456000.0)
+        for bad in (None, "", "nope", True, 0, -5):
+            self.assertIsNone(C.parse_ts(bad))
+
+
+class ClaudeRows(unittest.TestCase):
+    def endpoint_body(self, with_session=True):
+        limits = []
+        if with_session:
+            limits.append({"kind": "session", "group": "session", "percent": 42, "resets_at": iso(FUTURE - 2 * 86400),
+                           "severity": "normal", "scope": None, "is_active": True})
+        limits += [
+            {"kind": "weekly_all", "group": "weekly", "percent": 8, "resets_at": iso(FUTURE),
+             "severity": "normal", "scope": None, "is_active": False},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 0, "resets_at": iso(FUTURE),
+             "severity": "normal", "scope": {"model": {"id": None, "display_name": "Opus"}}, "is_active": False},
+        ]
+        return {"five_hour": None, "seven_day": {"utilization": 8.0, "resets_at": iso(FUTURE)}, "limits": limits}
+
+    def test_pro_max_has_5h_row_first(self):
+        rows, full = C.claude_rows(self.endpoint_body(), 100.0, "api")
+        self.assertTrue(full)
+        self.assertEqual([r["label"] for r in rows], ["5h", "Week", "Week · Opus"])
+        self.assertEqual(rows[0]["window_s"], 5 * 3600)
+        self.assertEqual(rows[1]["window_s"], 7 * 86400)
+        self.assertEqual(rows[0]["pct"], 42)
+
+    def test_plan_without_5h_window_shows_none(self):
+        rows, _ = C.claude_rows(self.endpoint_body(with_session=False), 100.0, "api")
+        self.assertNotIn("5h", [r["label"] for r in rows])
+
+    def test_order_is_5h_then_week_then_scoped_whatever_the_server_order(self):
+        body = self.endpoint_body()
+        body["limits"].reverse()  # server lists the scoped row first
+        st = C.RowStore()
+        rows, full = C.claude_rows(body, 100.0, "api")
+        st.apply(rows, full, 100.0, now=100.0)
+        self.assertEqual([r["label"] for r in st.list()], ["5h", "Week", "Week · Opus"])
+        ultra = self.endpoint_body(with_session=False)
+        ultra["limits"].reverse()
+        rows, _ = C.claude_rows(ultra, 100.0, "api")
+        self.assertEqual([r["label"] for r in sorted(rows, key=lambda r: r["order"])][0], "Week")
+
+    def test_legacy_only_payload(self):
+        payload = {"five_hour": {"used_percentage": 12, "resets_at": FUTURE - 2 * 86400},
+                   "seven_day": {"used_percentage": 3, "resets_at": FUTURE}}
+        rows, full = C.claude_rows(payload, 100.0, "statusline")
+        self.assertFalse(full)
+        self.assertEqual({r["key"]: r["pct"] for r in rows}, {"claude:session": 12, "claude:weekly_all": 3})
+
+    def test_fresher_legacy_reading_merges_into_server_row(self):
+        body = self.endpoint_body()
+        body["five_hour"] = {"used_percentage": 45, "resets_at": body["limits"][0]["resets_at"]}
+        rows, _ = C.claude_rows(body, 100.0, "statusline")
+        session = rows[0]
+        self.assertEqual((session["label"], session["pct"]), ("5h", 45))
+        self.assertEqual(min(r["order"] for r in rows), session["order"])
+
+    def test_not_a_dict(self):
+        self.assertEqual(C.claude_rows(None, 1, "api"), ([], False))
+
+
+class CodexRows(unittest.TestCase):
+    def test_app_server_shape(self):
+        by_id = {"codex": {"limitId": "codex", "primary": {"usedPercent": 7, "windowDurationMins": 10080,
+                                                          "resetsAt": FUTURE},
+                           "secondary": {"usedPercent": 30, "windowDurationMins": 300, "resetsAt": FUTURE - 86400}}}
+        rows = sorted(C.codex_rows(by_id, 100.0, "api"), key=lambda r: r["order"])
+        self.assertEqual([(r["label"], r["pct"]) for r in rows], [("5h", 30), ("Week", 7)])
+
+    def test_rollout_shape_and_null_windows(self):
+        rl = {"limit_id": "codex", "primary": {"used_percent": 97.0, "window_minutes": 10080, "resets_at": FUTURE},
+              "secondary": None}
+        rows = C.codex_rows({"codex": rl}, 100.0, "rollout")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["key"], "codex:codex:10080")
+        self.assertEqual(C.codex_rows({"premium": {"primary": None, "secondary": None}}, 1, "rollout"), [])
+
+    def test_other_limit_ids_are_labelled(self):
+        rows = C.codex_rows({"gpt_pro": {"limitName": "Pro model", "primary": {
+            "usedPercent": 5, "windowDurationMins": 10080, "resetsAt": FUTURE}}}, 1, "api")
+        self.assertEqual(rows[0]["label"], "Pro model · Week")
+
+
+class Merge(unittest.TestCase):
+    def r(self, pct, resets, as_of, order=0, sev=None):
+        return {"key": "k", "pct": pct, "resets_at": resets, "as_of": as_of, "order": order, "severity": sev}
+
+    def test_same_window_keeps_higher_reading(self):
+        out = C.merge_row(self.r(12, FUTURE, 100), self.r(10, FUTURE, 200), now=150)
+        self.assertEqual(out["pct"], 12)
+        self.assertEqual(out["as_of"], 200)
+
+    def test_newer_window_wins_even_if_lower(self):
+        out = C.merge_row(self.r(90, FUTURE, 100), self.r(2, FUTURE + 7 * 86400, 50), now=150)
+        self.assertEqual(out["pct"], 2)
+
+    def test_expired_window_is_replaced(self):
+        out = C.merge_row(self.r(90, 140, 100), self.r(0, None, 160), now=150)
+        self.assertEqual(out["pct"], 0)
+
+    def test_store_full_set_removes_missing_and_partial_keeps_order(self):
+        st = C.RowStore()
+        a = dict(self.r(5, FUTURE, 100, order=0), key="a")
+        b = dict(self.r(5, FUTURE, 100, order=1), key="b")
+        st.apply([a, b], True, 100, now=100)
+        st.apply([dict(self.r(9, FUTURE, 110, order=101), key="b")], False, 110, now=110)
+        self.assertEqual([r["key"] for r in st.list()], ["a", "b"])
+        self.assertEqual(st.rows["b"]["pct"], 9)
+        st.apply([dict(a, as_of=120)], True, 120, now=120)
+        self.assertEqual(list(st.rows), ["a"])
+
+
+class CodexArgs(unittest.TestCase):
+    def test_subcommands(self):
+        self.assertIsNone(C.codex_subcommand(["codex"]))
+        self.assertEqual(C.codex_subcommand(["codex", "-m", "gpt-5", "exec", "hi"]), "exec")
+        self.assertEqual(C.codex_subcommand(["codex", "--yolo", "app-server"]), "app-server")
+        self.assertEqual(C.codex_subcommand(["codex", "-c", "x=1", "fix the bug"]), "fix the bug")
+        self.assertEqual(C._split_win_cmdline('"C:\\a b\\codex.exe" exec "do it"'),
+                         ["C:\\a b\\codex.exe", "exec", "do it"])
+
+
+@unittest.skipUnless(C.IS_LINUX, "uses /proc to fake a live session")
+class ClaudeSessionScan(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        os.makedirs(os.path.join(self.dir, "sessions"))
+        self.proc_start = C.linux_stat(os.getpid())[19]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_session(self, name, **extra):
+        o = {"pid": os.getpid(), "procStart": self.proc_start, "sessionId": "sid-" + name,
+             "cwd": "/work/" + name, "name": name + "-1a", "kind": "interactive", "entrypoint": "cli",
+             "startedAt": int(time.time() * 1000) - 60000, "statusUpdatedAt": int(time.time() * 1000)}
+        o.update(extra)
+        with open(os.path.join(self.dir, "sessions", name + ".json"), "w") as fh:
+            json.dump(o, fh)
+
+    def test_states(self):
+        self.write_session("busyone", status="busy")
+        self.write_session("idleone", status="idle")
+        self.write_session("shellone", status="shell")
+        self.write_session("askone", status="busy", waitingFor="permission")
+        self.write_session("newstate", status="compacting")
+        self.write_session("spareone", status="idle", spare=True)
+        self.write_session("deadone", status="busy", procStart="1")
+        agents, _ = C.ClaudeSessions(self.dir).scan(time.time())
+        got = {a["name"]: (a["state"], a["detail"]) for a in agents}
+        self.assertEqual(got, {"busyone": ("working", None), "idleone": ("idle", None),
+                               "shellone": ("idle", None), "askone": ("waiting", "permission"),
+                               "newstate": ("working", "compacting")})
+
+    def test_title_and_subagents(self):
+        self.write_session("proj", status="busy")
+        proj = os.path.join(self.dir, "projects", "-work-proj")
+        sub = os.path.join(proj, "sid-proj", "subagents")
+        os.makedirs(sub)
+        with open(os.path.join(proj, "sid-proj.jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "user", "message": {}}) + "\n")
+            fh.write(json.dumps({"type": "ai-title", "aiTitle": "Fix the parser"}) + "\n")
+        for aid, finished in (("a1", None), ("a2", True)):
+            open(os.path.join(sub, "agent-%s.jsonl" % aid), "w").close()
+            meta = {"agentType": "general-purpose", "description": "Task " + aid, "model": "sonnet"}
+            if finished:
+                meta["finished"] = True
+            with open(os.path.join(sub, "agent-%s.meta.json" % aid), "w") as fh:
+                json.dump(meta, fh)
+        agents, _ = C.ClaudeSessions(self.dir).scan(time.time())
+        self.assertEqual(agents[0]["title"], "Fix the parser")
+        self.assertEqual([s["desc"] for s in agents[0]["subagents"]], ["Task a1"])
+
+
+class Rollouts(unittest.TestCase):
+    def test_turn_state_and_limits(self):
+        with tempfile.TemporaryDirectory() as home:
+            day = time.strftime("%Y/%m/%d")
+            d = os.path.join(home, "sessions", *day.split("/"))
+            os.makedirs(d)
+            path = os.path.join(d, "rollout-x.jsonl")
+            now = iso(time.time())
+            lines = [
+                {"type": "session_meta", "payload": {"id": "t1", "cwd": "/w", "timestamp": now}},
+                {"type": "event_msg", "timestamp": now, "payload": {"type": "task_started"}},
+                {"type": "event_msg", "timestamp": now, "payload": {"type": "token_count", "rate_limits": {
+                    "limit_id": "codex", "primary": {"used_percent": 11, "window_minutes": 10080,
+                                                     "resets_at": FUTURE}}}},
+            ]
+            with open(path, "w") as fh:
+                fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+            w = C.RolloutWatcher(home)
+            found = w.scan()
+            self.assertEqual(len(found), 1)
+            self.assertTrue(w.files[path].turn_open)
+            with open(path, "a") as fh:
+                fh.write(json.dumps({"type": "event_msg", "timestamp": now,
+                                     "payload": {"type": "task_complete"}}) + "\n")
+            self.assertEqual(w.scan(), [])
+            self.assertFalse(w.files[path].turn_open)
+
+
+class Tap(unittest.TestCase):
+    def test_saves_only_rate_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "usagew", "rate_limits.json")
+            with mock.patch.object(T, "TAP_FILE", target):
+                payload = {"cwd": "/private", "session_id": "s", "transcript_path": "/x",
+                           "rate_limits": {"seven_day": {"used_percentage": 3, "resets_at": FUTURE}}}
+                self.assertTrue(T.save(payload))
+                saved = json.load(open(target))
+                self.assertEqual(set(saved), {"saved_at", "rate_limits"})
+                self.assertFalse(T.save({"rate_limits": None}))
+
+    def test_default_line(self):
+        line = T.default_line({"model": {"display_name": "Opus"}, "rate_limits": {"limits": [
+            {"kind": "session", "group": "session", "percent": 42, "resets_at": iso(time.time() + 3700)}]}})
+        self.assertTrue(line.startswith("Opus · 5h 42% 1h"), line)
+
+
+if __name__ == "__main__":
+    unittest.main()
