@@ -110,5 +110,31 @@ class FitPlan(unittest.TestCase):
         self.assertEqual(text, "+%d more sessions" % (30 - shown))
 
 
+@unittest.skipIf(W is None, "tkinter not available")
+class Workflows(unittest.TestCase):
+    def test_cleaned(self):
+        a = W.clean_snapshot({"agents": [{"provider": "claude", "workflows": [
+            {"name": "flow", "done": "3", "total": float("inf"), "agents": [{"desc": "x"}, 4]}, "junk"]}]})["agents"][0]
+        wf, = a["workflows"]
+        self.assertEqual((wf["name"], wf["done"], wf["total"], len(wf["agents"])), ("flow", 3, 0, 1))  # numeric text is accepted, inf is not
+
+    def test_rows_under_a_session(self):
+        a = {"provider": "claude", "subagents": [{"desc": "s1"}],
+             "workflows": [{"name": "f1", "agents": [{"desc": "w%d" % i} for i in range(5)]},
+                           {"name": "f2", "agents": [{"desc": "z"}]}]}
+        rows = [(k, (p.get("sub") or p.get("wf") or {}).get("desc") or (p.get("wf") or {}).get("name"),
+                 p.get("nested"), p.get("n")) for k, p in W.Widget.sub_rows(a)]
+        self.assertEqual(rows, [("sub", "s1", False, None), ("wf", "f1", None, None), ("sub", "w0", True, None),
+                                ("sub", "w1", True, None), ("sub", "w2", True, None), ("wf", "f2", None, None),
+                                ("sub_more", None, None, 3)])
+
+    def test_fit_drops_workflow_rows_first(self):
+        a = {"provider": "claude"}
+        plan = [("limit", {"prov": "claude"}), ("agent", a), ("wf", {"agent": a, "wf": {}}),
+                ("sub", {"agent": a, "sub": {}})]
+        out = W.Widget.fit_plan(FitPlan.Stub(), plan, 25)
+        self.assertEqual([k for k, _ in out], ["limit", "agent"])
+
+
 if __name__ == "__main__":
     unittest.main()

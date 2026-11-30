@@ -17,6 +17,7 @@ Data sources, freshest first:
           `codex app-server` account/rateLimits/read
   Agents  ~/.claude/sessions/<pid>.json         Claude Code's live-session registry
           ~/.claude/projects/*/<session>/subagents/*.meta.json
+          ~/.claude/projects/*/<session>/subagents/workflows/<run>/journal.jsonl (workflows)
           running `codex` processes + their rollout files
 
 Credentials are only read to make the usage request; they are never printed, logged, cached
@@ -948,6 +949,26 @@ class RolloutWatcher:
 # "shell" is what Claude Code writes for an idle session whose prompt is in shell (!) mode
 _CLAUDE_IDLE_STATUSES = ("idle", "shell", "")
 _SID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_WF_RUN_RE = re.compile(r"wf_[A-Za-z0-9_-]{1,64}")
+_AGENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# a background task's end, as Claude Code queues it for the session; for a subagent the task id is
+# its agent id. A stopped subagent is never marked finished in its meta, so this is how we know.
+# Only the timestamped "enqueue" line counts: request copies in the transcript repeat old notices.
+_TASK_END_RE = re.compile(rb"<task-id>([A-Za-z0-9_-]{1,64})</task-id>(?:(?!<task-id>).){0,800}?"
+                          rb"<status>(completed|failed|killed|stopped)</status>", re.S)
+STOP_SLACK_S = 5   # a stopped subagent's last write lands just after its stop notice
+_WF_RUN_IN_TEXT_RE = re.compile(r"\b(wf_[A-Za-z0-9_-]{1,64})")
+_META_NAME_RE = re.compile(r"""\bname\s*:\s*['"]([^'"\n]{1,120})['"]""")
+
+def _text(v):
+    return v if isinstance(v, str) and v else None
+
+
+def _before(t, proc_started, slack=2.0):
+    """True when something last wrote before the current session process started: a subagent or
+    workflow left over from an earlier run of the same session (killed, then resumed)."""
+    return proc_started is not None and t < proc_started - slack
+
 
 class ClaudeSessions:
     """Live Claude Code sessions from the session registry, with titles and running subagents.
@@ -960,6 +981,7 @@ class ClaudeSessions:
     SUB_FULL_EVERY_S = 15
     TITLE_HEAD = TITLE_TAIL = 256 * 1024
     TITLE_STEP_MAX = 1024 * 1024
+    DEEP_TAIL = 4 * 1024 * 1024
 
     def __init__(self, claude_dir):
         self.dir = claude_dir
@@ -983,6 +1005,8 @@ class ClaudeSessions:
         return tr
 
     def _title(self, s, transcript):
+        """The session's title, from what was appended to its transcript since last time (plus,
+        on the first look, its start and end). Task-end notices are picked up on the way."""
         try:
             size = os.path.getsize(transcript)
         except OSError:
@@ -997,6 +1021,8 @@ class ClaudeSessions:
                 spans.append((max(self.TITLE_HEAD, size - self.TITLE_TAIL), size))
         else:  # only what was appended since last time
             spans = [(max(off, size - self.TITLE_STEP_MAX), size)]
+            if spans[0][0] > off:
+                s["deep_done"] = False  # a burst was skipped: a stop notice may be in it
         try:
             with open(transcript, "rb") as fh:
                 for a, b in spans:
@@ -1008,9 +1034,87 @@ class ClaudeSessions:
                     for line in chunk[:cut].split(b"\n"):
                         if b'-title"' in line:
                             self._title_line(s, line)
+                        self._transcript_events(s, line)
         except OSError:
             pass
         return s.get("custom") or s.get("ai")
+
+    def _deep_ends(self, s, transcript):
+        """Task ends and workflow launches from further back (the last 4 MB, well over 20 minutes
+        of a busy session), read once per session and only when a subagent looks unfinished or a
+        running workflow has no name yet: the first look at a transcript covers just its start
+        and end, so an earlier stop or launch would be missed."""
+        s["deep_done"] = True
+        try:
+            with open(transcript, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, fh.tell() - self.DEEP_TAIL))
+                chunk = fh.read(self.DEEP_TAIL)
+        except OSError:
+            return
+        for line in chunk.split(b"\n"):
+            self._transcript_events(s, line)
+
+    def _transcript_events(self, s, line):
+        if b'"api-request-blob"' in line:  # copies of whole requests: nothing new in them
+            return
+        if b"<task-id>" in line and b'"enqueue"' in line:
+            self._task_ends(s, line)
+        if b'"Workflow"' in line or b"Workflow launched" in line:
+            self._workflow_launch(s, line)
+
+    @staticmethod
+    def _workflow_launch(s, line):
+        """A workflow started from a saved script or by name has no named copy of its script, so
+        its name comes from the call that started it; the call's result names the run."""
+        try:
+            o = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            return
+        msg = o.get("message") if isinstance(o, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            return
+        calls = s.setdefault("wf_calls", {})
+        for x in content:
+            if not isinstance(x, dict):
+                continue
+            if x.get("type") == "tool_use" and x.get("name") == "Workflow" and isinstance(x.get("input"), dict):
+                i, name = x["input"], _text(x["input"].get("name"))
+                if not name and isinstance(i.get("script"), str):
+                    m = _META_NAME_RE.search(i["script"])
+                    name = m.group(1) if m else None
+                if not name and isinstance(i.get("scriptPath"), str):
+                    base = re.split(r"[\\/]", i["scriptPath"])[-1]
+                    name = re.sub(r"(-wf_[A-Za-z0-9_-]+)?\.[A-Za-z]+$", "", base) or None
+                if name and isinstance(x.get("id"), str):
+                    calls[x["id"]] = name
+                    if len(calls) > 50:
+                        calls.pop(next(iter(calls)))
+            elif x.get("type") == "tool_result" and x.get("tool_use_id") in calls:
+                m = _WF_RUN_IN_TEXT_RE.search(json.dumps(x.get("content"))[:20000])
+                if m:
+                    names = s.setdefault("wf_names", {})
+                    names[m.group(1)] = (calls.pop(x["tool_use_id"]), parse_ts(o.get("timestamp")))
+                    if len(names) > 200:
+                        names.pop(next(iter(names)))
+
+    @staticmethod
+    def _task_ends(s, line):
+        try:
+            o = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            return
+        if not isinstance(o, dict) or o.get("type") != "queue-operation" or o.get("operation") != "enqueue":
+            return
+        when = parse_ts(o.get("timestamp"))
+        if when is None:
+            return
+        ends = s.setdefault("task_ends", {})
+        for tid, _status in _TASK_END_RE.findall(line):
+            ends[tid.decode("ascii")] = when
+        if len(ends) > 1000:  # keep the newest half
+            s["task_ends"] = dict(sorted(ends.items(), key=lambda kv: kv[1])[500:])
 
     @staticmethod
     def _title_line(s, line):
@@ -1025,7 +1129,7 @@ class ClaudeSessions:
         elif o.get("type") == "ai-title":
             s["ai"] = o.get("aiTitle") or o.get("title") or s.get("ai")
 
-    def _subagents(self, s, transcript, sid, now):
+    def _subagents(self, s, transcript, sid, now, proc_started=None):
         if not transcript:
             return []
         subdir = os.path.join(os.path.dirname(transcript), sid, "subagents")
@@ -1046,7 +1150,7 @@ class ClaudeSessions:
         metas, fresh, live, out = s.get("sub_meta", {}), [], [], []
         for name in check:
             mt = mtime(os.path.join(subdir, name))
-            if mt is None or now - mt > SUBAGENT_STALE_S:
+            if mt is None or now - mt > SUBAGENT_STALE_S or _before(mt, proc_started):
                 continue
             fresh.append(name)
             meta_name = name[:-len(".jsonl")] + ".meta.json"
@@ -1059,13 +1163,132 @@ class ClaudeSessions:
                 metas[name] = (meta_mt, meta)
             if not isinstance(meta, dict) or meta.get("finished") is True:
                 continue
+            aid = name[len("agent-"):-len(".jsonl")]
+            if aid not in s.get("task_ends", {}) and not s.get("deep_done"):
+                self._deep_ends(s, transcript)  # looks unfinished: was it stopped before we started?
+            ended = s.get("task_ends", {}).get(aid)
+            if ended is not None and mt <= ended + STOP_SLACK_S:
+                continue  # stopped or failed (unless it was resumed and wrote again since)
             live.append(name)
-            out.append({"desc": meta.get("description") or meta.get("agentType") or "subagent",
-                        "type": meta.get("agentType"), "model": meta.get("model"), "since": meta_mt or mt})
+            out.append({"desc": _text(meta.get("description")) or _text(meta.get("agentType")) or "subagent",
+                        "type": _text(meta.get("agentType")), "model": _text(meta.get("model")), "since": meta_mt or mt})
         s["sub_live"] = live
         s["sub_meta"] = {n: metas[n] for n in fresh}  # only what we may need again soon
         out.sort(key=lambda a: a["since"])
         return out
+
+    def _workflows(self, s, transcript, sid, now, proc_started=None):
+        """Running workflows of a session. A run keeps a journal of "started"/"result" events and
+        its agents' logs in <sid>/subagents/workflows/<run>/; <sid>/workflows/<run>.json appears
+        when it ends (completed, failed or killed). A run that stopped writing before the session's
+        process started was cut off by a restart (no end file then). Ended runs aren't read again."""
+        if not transcript:
+            return []
+        base = os.path.join(os.path.dirname(transcript), sid)
+        runs_dir = os.path.join(base, "subagents", "workflows")
+        runs, ended = s.setdefault("wf_runs", {}), s.setdefault("wf_ended", set())
+        dir_mt = mtime(runs_dir)
+        if dir_mt is None and not runs:
+            return []
+        if dir_mt != s.get("wf_dir_mt") or now - s.get("wf_full_at", -1e9) >= self.SUB_FULL_EVERY_S:
+            s["wf_dir_mt"], s["wf_full_at"] = dir_mt, now  # a run started, or a while passed
+            try:
+                names = set(n for n in os.listdir(runs_dir) if _WF_RUN_RE.fullmatch(n))
+            except OSError:
+                names = set()
+            ended &= names
+            for n in list(runs):
+                if n not in names:
+                    del runs[n]
+            for n in names - ended - set(runs):
+                if os.path.exists(os.path.join(base, "workflows", n + ".json")):
+                    ended.add(n)
+                else:
+                    runs[n] = {"off": 0, "started": {}, "done": set(), "models": {}, "phase": None,
+                               "name": self._workflow_name(base, n), "first_seen": now}
+        out = []
+        for n, r in sorted(runs.items()):
+            if r["name"][0] is None and s["wf_full_at"] == now:  # its script may land a bit later
+                r["name"] = self._workflow_name(base, n)
+            if os.path.exists(os.path.join(base, "workflows", n + ".json")):
+                ended.add(n)
+                del runs[n]
+                continue
+            rdir = os.path.join(runs_dir, n)
+            last = self._read_journal(r, os.path.join(rdir, "journal.jsonl"))
+            agents = []
+            for aid, (label, _phase) in r["started"].items():
+                if aid in r["done"]:
+                    continue
+                mt = mtime(os.path.join(rdir, "agent-%s.jsonl" % aid))
+                if mt is None or now - mt > SUBAGENT_STALE_S:
+                    continue  # never wrote, or died without a result
+                last = max(last or 0, mt)
+                if aid not in r["models"]:
+                    meta_path = os.path.join(rdir, "agent-%s.meta.json" % aid)
+                    meta = read_json(meta_path)
+                    r["models"][aid] = (_text(meta.get("model")) if isinstance(meta, dict) else None,
+                                        mtime(meta_path) or mt)
+                model, since = r["models"][aid]
+                agents.append({"desc": label or "agent", "type": "workflow", "model": model, "since": since})
+            if last is None or now - last > SUBAGENT_STALE_S or _before(last, proc_started):
+                ended.add(n)  # abandoned: its session was closed, killed or restarted mid-run
+                del runs[n]
+                continue
+            agents.sort(key=lambda a: a["since"])
+            if r["name"][0] is None and n not in s.get("wf_names", {}) and not s.get("deep_done"):
+                self._deep_ends(s, transcript)  # its launch may be further back than we've read
+            name, since = r["name"] if r["name"][0] else s.get("wf_names", {}).get(n, (None, None))
+            out.append({"name": name or "workflow", "since": since or r["first_seen"],
+                        "done": len(r["done"] & set(r["started"])), "total": len(r["started"]),
+                        "phase": r["phase"], "agents": agents})
+        return out
+
+    @staticmethod
+    def _workflow_name(base, run):
+        """(name, launch time) from the script saved at launch: workflows/scripts/<name>-<run>.js"""
+        sdir = os.path.join(base, "workflows", "scripts")
+        try:
+            for f in os.listdir(sdir):
+                if f.endswith("-%s.js" % run):
+                    return f[:-len("-%s.js" % run)], mtime(os.path.join(sdir, f))
+        except OSError:
+            pass
+        return None, None
+
+    @staticmethod
+    def _read_journal(r, path):
+        """Read what was appended to a run's journal; returns its mtime (None if it's gone)."""
+        try:
+            st = os.stat(path)
+            if st.st_size < r["off"]:  # replaced: start over
+                r.update(off=0, started={}, done=set())
+            if st.st_size > r["off"]:
+                with open(path, "rb") as fh:
+                    fh.seek(r["off"])
+                    chunk = fh.read(st.st_size - r["off"])
+                cut = chunk.rfind(b"\n") + 1  # an unfinished last line is read again next time
+                r["off"] += cut
+                for line in chunk[:cut].split(b"\n"):
+                    try:
+                        o = json.loads(line.decode("utf-8", "replace")) if line.strip() else None
+                    except ValueError:
+                        continue
+                    if not isinstance(o, dict) or not isinstance(o.get("agentId"), str):
+                        continue
+                    aid = o["agentId"]
+                    if not _AGENT_ID_RE.fullmatch(aid):  # it becomes part of a file name
+                        continue
+                    if o.get("type") == "started":
+                        label, phase = o.get("label"), o.get("phase")
+                        r["started"][aid] = (label if isinstance(label, str) else None,
+                                             phase if isinstance(phase, str) else None)
+                        r["phase"] = r["started"][aid][1] or r["phase"]
+                    elif o.get("type") == "result":
+                        r["done"].add(aid)
+            return st.st_mtime
+        except OSError:
+            return None
 
     def _read_session(self, path):
         try:
@@ -1107,16 +1330,23 @@ class ClaudeSessions:
                 state = "working"
                 if status != "busy":
                     detail = status
+            proc_started = parse_ts(o.get("startedAt"))  # this process; a resumed session has a new one
+            title = self._title(s, transcript) if transcript else None  # also reads task ends
+            subs = self._subagents(s, transcript, sid, now, proc_started)
+            flows = self._workflows(s, transcript, sid, now, proc_started)
+            since = parse_ts(o.get("statusUpdatedAt") or o.get("updatedAt") or o.get("startedAt"))
+            if state == "idle" and (subs or flows):  # at the prompt, but agents still run for it
+                state, detail = "working", "background"
+                since = min([x["since"] for x in subs + flows if x.get("since")] or [since])
             agents.append({
                 "provider": "claude", "id": "claude:" + sid, "pid": pid,
                 "name": base_name(o.get("cwd")) or o.get("name") or sid[:8],
-                "title": self._title(s, transcript) if transcript else None, "cwd": o.get("cwd"),
+                "title": title, "cwd": o.get("cwd"),
                 "state": state, "detail": detail,
-                "since": parse_ts(o.get("statusUpdatedAt") or o.get("updatedAt") or o.get("startedAt")),
-                "started": parse_ts(o.get("startedAt")),
+                "since": since, "started": proc_started,
                 "kind": o.get("kind"), "entry": o.get("entrypoint"),
                 "remote": bool(o.get("bridgeSessionId")),
-                "subagents": self._subagents(s, transcript, sid, now),
+                "subagents": subs, "workflows": flows,
             })
         for path in [p for p in self.files if p not in seen_files]:
             del self.files[path]

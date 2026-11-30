@@ -21,8 +21,10 @@ subscription limits you've used, and every agent session running right now.
   provider with the most rows folds the rest into "+N more sessions".
 - **Every running agent:** each Claude Code session (terminal, VS Code, remote control,
   `claude -p`) and each Codex process. A session shows as **working**, **needs you** (waiting
-  for a permission or answer) or **idle**. Its running subagents are listed under it. More than
-  two idle sessions fold into one row.
+  for a permission or answer) or **idle**. Its running subagents and workflows are listed under
+  it, a workflow with its progress (for example "3/5 done") and its running agents. A session
+  whose agents keep working after it returned to the prompt counts as working. More than two
+  idle sessions fold into one row.
 - **WSL-aware.** On Windows it also reads every *running* WSL distro, by piping the collector
   into `wsl.exe`. Nothing has to be installed inside WSL, and it never starts a stopped distro.
 
@@ -89,7 +91,8 @@ The widget runs one collector in-process and one inside each running WSL distro.
 | Claude limits | the status line tap, plus `GET https://api.anthropic.com/api/oauth/usage` (the endpoint behind `/usage`) using Claude Code's local login |
 | Codex limits | `rate_limits` in `~/.codex/sessions/**/rollout-*.jsonl`, plus `codex app-server` → `account/rateLimits/read` |
 | Claude sessions | `~/.claude/sessions/<pid>.json` (Claude Code's live-session registry), checked against the running process |
-| Claude subagents | `~/.claude/projects/*/<session>/subagents/*.meta.json` that aren't finished yet |
+| Claude subagents | `~/.claude/projects/*/<session>/subagents/*.meta.json` that aren't finished, minus those the session's transcript says were stopped |
+| Claude workflows | each run's `journal.jsonl` in `<session>/subagents/workflows/<run>/`, until `<session>/workflows/<run>.json` says it ended |
 | Codex sessions | running `codex` processes, matched to their rollout log for working/idle and the thread name |
 
 When two sources disagree about the same window, the higher reading wins, because usage only

@@ -40,17 +40,22 @@ class DemoSource:
             row("codex", "codex:codex:10080", "Week", 81.0, 2 * 86400 + 5 * 3600, 7 * 86400, None, 10080),
         ]
 
-        def agent(prov, name, state, since_s, subs=(), kind="interactive"):
+        def agent(prov, name, state, since_s, subs=(), kind="interactive", flows=()):
             return {"provider": prov, "id": "%s:%s" % (prov, name), "name": name, "title": None,
                     "cwd": "/home/demo/" + name, "state": state, "detail": None, "since": now - since_s,
                     "started": now - since_s - 600, "kind": kind, "entry": "cli", "remote": False,
                     "subagents": [{"desc": d, "type": "general-purpose", "model": m, "since": now - s, "last": now}
-                                  for d, m, s in subs]}
+                                  for d, m, s in subs],
+                    "workflows": [{"name": n, "done": done, "total": total, "since": now - s, "phase": phase,
+                                   "agents": [{"desc": d, "type": "workflow", "model": m, "since": now - t}
+                                              for d, m, t in fa]} for n, done, total, s, phase, fa in flows]}
 
         agents = [
             agent("claude", "api-server", "working", 760, [("Review auth middleware", "sonnet", 95),
                                                            ("Find flaky tests", "haiku", 40)]),
             agent("claude", "docs-site", "waiting", 75),
+            agent("claude", "research", "working", 410, flows=[
+                ("compare-vendors", 3, 5, 410, "Verify", [("verify:pricing", "opus", 130), ("verify:support", "opus", 25)])]),
             agent("claude", "mobile-app", "idle", 2 * 3600),
             agent("claude", "infra", "idle", 5 * 3600),
             agent("claude", "notebooks", "idle", 26 * 3600),

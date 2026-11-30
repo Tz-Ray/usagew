@@ -229,6 +229,60 @@ class ClaudeSessionCaching(_SessionDir):
             fh.write(line[10:])
         self.assertEqual(cs.scan(time.time())[0][0]["title"], "Renamed")
 
+    def test_stopped_subagent_hides_until_it_is_resumed(self):
+        # a stopped subagent is never marked finished; the session's transcript gets the stop notice
+        self.write_session("stop", status="idle")
+        proj = os.path.join(self.dir, "projects", "-work-stop")
+        sub = os.path.join(proj, "sid-stop", "subagents")
+        os.makedirs(sub)
+        tr = os.path.join(proj, "sid-stop.jsonl")
+        log = os.path.join(sub, "agent-a7.jsonl")
+        open(log, "w").close()
+        with open(os.path.join(sub, "agent-a7.meta.json"), "w") as fh:
+            json.dump({"agentType": "general-purpose", "description": "probe"}, fh)
+        cs = C.ClaudeSessions(self.dir)
+        open(tr, "w").close()
+        self.assertEqual([x["desc"] for x in cs.scan(time.time())[0][0]["subagents"]], ["probe"])
+        stop = time.time()
+        notice = ("<task-notification>\n<task-id>a7</task-id>\n<tool-use-id>t</tool-use-id>\n"
+                  "<status>killed</status>\n<summary>stopped</summary>\n</task-notification>")
+        with open(tr, "a") as fh:
+            fh.write(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                 "timestamp": C.time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(stop)),
+                                 "content": notice}) + "\n")
+        a = cs.scan(time.time())[0][0]
+        self.assertEqual((a["state"], a["subagents"]), ("idle", []))
+        os.utime(log, (stop + 30, stop + 30))  # resumed: it writes again well after the stop
+        with open(tr, "a") as fh:  # request copies repeat the old notice, without a timestamp
+            fh.write(json.dumps({"type": "api-request-blob", "body": notice}) + "\n")
+        self.assertEqual(cs.scan(time.time())[0][0]["subagents"], [])  # same files: seen at the next full listing
+        a = cs.scan(time.time() + cs.SUB_FULL_EVERY_S)[0][0]
+        self.assertEqual((a["state"], [x["desc"] for x in a["subagents"]]), ("working", ["probe"]))
+
+    def test_stop_from_before_the_widget_started_is_found(self):
+        # the stop notice sits further back than the first look at the transcript reads
+        self.write_session("deep", status="idle")
+        proj = os.path.join(self.dir, "projects", "-work-deep")
+        sub = os.path.join(proj, "sid-deep", "subagents")
+        os.makedirs(sub)
+        open(os.path.join(sub, "agent-a9.jsonl"), "w").close()
+        with open(os.path.join(sub, "agent-a9.meta.json"), "w") as fh:
+            json.dump({"description": "stopped earlier"}, fh)
+        stop = time.time() - 5
+        filler = json.dumps({"type": "assistant", "message": {"content": "x" * 3000}}) + "\n"
+        with open(os.path.join(proj, "sid-deep.jsonl"), "w") as fh:
+            fh.write(filler * 120)  # ~360 KB before and after: outside the first look's 256 KB at each end
+            fh.write(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(stop)),
+                                 "content": "<task-id>a9</task-id>\n<status>stopped</status>"}) + "\n")
+            fh.write(filler * 120)
+        os.utime(os.path.join(sub, "agent-a9.jsonl"), (stop, stop))
+        a = C.ClaudeSessions(self.dir).scan(time.time())[0][0]
+        self.assertEqual((a["state"], a["subagents"]), ("idle", []))
+        blind = C.ClaudeSessions(self.dir)
+        blind.DEEP_TAIL = 0  # control: without the deeper look the stop is missed
+        self.assertEqual(len(blind.scan(time.time())[0][0]["subagents"]), 1)
+
     def test_subagents_come_and_go_between_full_listings(self):
         self.write_session("subs", status="busy")
         proj = os.path.join(self.dir, "projects", "-work-subs")
@@ -263,6 +317,97 @@ class ClaudeSessionCaching(_SessionDir):
         os.remove(os.path.join(self.dir, "sessions", "gone.json"))
         cs.scan(time.time())
         self.assertEqual((cs.state, cs.files), ({}, {}))
+
+
+@unittest.skipUnless(C.IS_LINUX, "uses /proc to fake a live session")
+class ClaudeWorkflows(_SessionDir):
+    """A workflow runs in the background: its session sits idle at the prompt meanwhile."""
+
+    def make_run(self, run, events, agents, name="my-flow", age=0):
+        base = os.path.join(self.dir, "projects", "-work-wf", "sid-wf")
+        rdir = os.path.join(base, "subagents", "workflows", run)
+        os.makedirs(rdir)
+        os.makedirs(os.path.join(base, "workflows", "scripts"), exist_ok=True)
+        open(os.path.join(base, "workflows", "scripts", "%s-%s.js" % (name, run)), "w").close()
+        for aid, model in agents:
+            open(os.path.join(rdir, "agent-%s.jsonl" % aid), "w").close()
+            with open(os.path.join(rdir, "agent-%s.meta.json" % aid), "w") as fh:
+                json.dump({"agentType": "workflow-subagent", "model": model}, fh)
+        self.journal(run, events)
+        if age:
+            old = time.time() - age
+            for f in os.listdir(rdir):
+                os.utime(os.path.join(rdir, f), (old, old))
+        return base
+
+    def journal(self, run, events):
+        path = os.path.join(self.dir, "projects", "-work-wf", "sid-wf", "subagents", "workflows", run, "journal.jsonl")
+        with open(path, "a") as fh:
+            for e in events:
+                fh.write(json.dumps(e) + "\n")
+
+    def test_running_workflow_shows_until_it_ends(self):
+        self.write_session("wf", status="idle")
+        os.makedirs(os.path.join(self.dir, "projects", "-work-wf"))
+        open(os.path.join(self.dir, "projects", "-work-wf", "sid-wf.jsonl"), "w").close()
+        base = self.make_run("wf_abc-123", [
+            {"type": "launched"},
+            {"type": "started", "agentId": "a1", "label": "discover", "phase": "Discover"},
+            {"type": "started", "agentId": "a2", "label": "extract:x", "phase": "Extract"},
+            {"type": "started", "agentId": "../../evil", "label": "bad id", "phase": "Extract"},
+            {"type": "result", "agentId": "a1", "result": {"ok": True}}], [("a1", "sonnet"), ("a2", "opus")])
+        cs = C.ClaudeSessions(self.dir)
+        a = cs.scan(time.time())[0][0]
+        self.assertEqual((a["state"], a["detail"]), ("working", "background"))
+        wf, = a["workflows"]
+        self.assertEqual((wf["name"], wf["done"], wf["total"], wf["phase"]), ("my-flow", 1, 2, "Extract"))  # the bad id is ignored
+        self.assertEqual([(x["desc"], x["model"]) for x in wf["agents"]], [("extract:x", "opus")])
+        self.journal("wf_abc-123", [{"type": "result", "agentId": "a2"}])
+        wf, = cs.scan(time.time())[0][0]["workflows"]
+        self.assertEqual((wf["done"], wf["agents"]), (2, []))
+        with open(os.path.join(base, "workflows", "wf_abc-123.json"), "w") as fh:
+            json.dump({"status": "completed"}, fh)
+        a = cs.scan(time.time())[0][0]
+        self.assertEqual((a["state"], a["workflows"]), ("idle", []))
+
+    def test_leftovers_from_before_a_restart_are_not_shown(self):
+        # killed mid-run and resumed two minutes later: same session id, new process
+        self.write_session("wf", status="idle", startedAt=int(time.time() * 1000))
+        os.makedirs(os.path.join(self.dir, "projects", "-work-wf", "sid-wf", "subagents"))
+        open(os.path.join(self.dir, "projects", "-work-wf", "sid-wf.jsonl"), "w").close()
+        self.make_run("wf_cut", [{"type": "started", "agentId": "a1", "label": "x"}], [("a1", "sonnet")], age=120)
+        sub = os.path.join(self.dir, "projects", "-work-wf", "sid-wf", "subagents", "agent-s1")
+        open(sub + ".jsonl", "w").close()
+        with open(sub + ".meta.json", "w") as fh:
+            json.dump({"agentType": "general-purpose"}, fh)  # never marked finished
+        old = time.time() - 120
+        os.utime(sub + ".jsonl", (old, old))
+        a = C.ClaudeSessions(self.dir).scan(time.time())[0][0]
+        self.assertEqual((a["state"], a["subagents"], a["workflows"]), ("idle", [], []))
+
+    def test_run_started_from_a_saved_script_is_named_from_the_call(self):
+        self.write_session("wf", status="busy")
+        os.makedirs(os.path.join(self.dir, "projects", "-work-wf"))
+        tr = os.path.join(self.dir, "projects", "-work-wf", "sid-wf.jsonl")
+        self.make_run("wf_new", [{"type": "started", "agentId": "a1", "label": "x"}], [("a1", "sonnet")], name="other")
+        os.remove(os.path.join(self.dir, "projects", "-work-wf", "sid-wf", "workflows", "scripts", "other-wf_new.js"))
+        with open(tr, "w") as fh:  # the call names a script saved by an earlier run; its result names the new run
+            fh.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "tu1", "name": "Workflow",
+                 "input": {"scriptPath": "/x/workflows/scripts/nightly-sweep-wf_old.js"}}]}}) + "\n")
+            fh.write(json.dumps({"type": "user", "timestamp": "2030-01-01T00:00:00Z", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "tu1",
+                 "content": "Workflow launched in background. Transcript dir: /x/subagents/workflows/wf_new"}]}}) + "\n")
+        wf, = C.ClaudeSessions(self.dir).scan(time.time())[0][0]["workflows"]
+        self.assertEqual(wf["name"], "nightly-sweep")
+
+    def test_abandoned_run_is_not_shown(self):
+        self.write_session("wf", status="busy")
+        os.makedirs(os.path.join(self.dir, "projects", "-work-wf"))
+        open(os.path.join(self.dir, "projects", "-work-wf", "sid-wf.jsonl"), "w").close()
+        self.make_run("wf_old", [{"type": "started", "agentId": "a1", "label": "x"}], [("a1", "sonnet")],
+                      age=C.SUBAGENT_STALE_S + 60)
+        self.assertEqual(C.ClaudeSessions(self.dir).scan(time.time())[0][0]["workflows"], [])
 
 
 class Polling(unittest.TestCase):

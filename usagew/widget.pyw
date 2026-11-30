@@ -510,19 +510,37 @@ def _clean_row(r, prov):
             "order": C.num(r.get("order")) or 0.0}
 
 
+def _clean_sub(sa):
+    return {"desc": _txt(sa.get("desc")) or "subagent", "type": _txt(sa.get("type"), 60),
+            "model": _txt(sa.get("model"), 60), "since": C.num(sa.get("since"))}
+
+
+def _count(v):
+    return int(max(0, min(C.num(v) or 0, 99999)))
+
+
+def _clean_flow(w):
+    agents = w.get("agents") if isinstance(w.get("agents"), list) else []
+    return {"name": _txt(w.get("name"), 120) or "workflow", "done": _count(w.get("done")),
+            "total": _count(w.get("total")), "since": C.num(w.get("since")),
+            "phase": _txt(w.get("phase"), 60), "agents": [_clean_sub(x) for x in agents[:50] if isinstance(x, dict)]}
+
+
+def _list(v):
+    return v if isinstance(v, list) else []
+
+
 def _clean_agent(a):
     if not isinstance(a, dict) or a.get("provider") not in ("claude", "codex"):
         return None
-    subs = a.get("subagents") if isinstance(a.get("subagents"), list) else []
     return {"provider": a["provider"], "id": _txt(a.get("id"), 160), "pid": C.num(a.get("pid")),
             "name": _txt(a.get("name"), 80) or "session", "title": _txt(a.get("title")),
             "cwd": _txt(a.get("cwd"), 1024), "state": _txt(a.get("state"), 20),
             "detail": _txt(a.get("detail"), 60), "since": C.num(a.get("since")),
             "started": C.num(a.get("started")), "kind": _txt(a.get("kind"), 20),
             "entry": _txt(a.get("entry"), 20), "remote": a.get("remote") is True,
-            "subagents": [{"desc": _txt(sa.get("desc")) or "subagent", "type": _txt(sa.get("type"), 60),
-                           "model": _txt(sa.get("model"), 60), "since": C.num(sa.get("since"))}
-                          for sa in subs[:50] if isinstance(sa, dict)]}
+            "subagents": [_clean_sub(sa) for sa in _list(a.get("subagents"))[:50] if isinstance(sa, dict)],
+            "workflows": [_clean_flow(w) for w in _list(a.get("workflows"))[:10] if isinstance(w, dict)]}
 
 
 def clean_snapshot(snap):
@@ -895,11 +913,7 @@ class Widget:
             idle = [a for a in mine if a.get("state") == "idle"]
             for a in active:
                 out.append(("agent", a))
-                subs = a.get("subagents") or []
-                for sa in subs[:4]:
-                    out.append(("sub", {"agent": a, "sub": sa}))
-                if len(subs) > 4:
-                    out.append(("sub_more", {"agent": a, "n": len(subs) - 4}))
+                out.extend(self.sub_rows(a))
             if self.settings["hide_idle"] or not idle:
                 continue
             if len(idle) <= self.settings["idle_collapse"] or prov in self.expanded_idle:
@@ -912,21 +926,42 @@ class Widget:
         return out
 
     @staticmethod
+    def sub_rows(a, max_agents=4):
+        """Rows under a session: its subagents, then each workflow with its running agents
+        indented under it. Every workflow gets its row; at most 4 agent rows show, then "+N more"."""
+        rows, hidden = [], 0
+        items = [(sa, False) for sa in a.get("subagents") or []]
+        for wf in a.get("workflows") or []:
+            items.append((wf, None))
+            items += [(sa, True) for sa in wf.get("agents") or []]
+        for x, nested in items:
+            if nested is None:
+                rows.append(("wf", {"agent": a, "wf": x}))
+            elif max_agents:
+                rows.append(("sub", {"agent": a, "sub": x, "nested": nested}))
+                max_agents -= 1
+            else:
+                hidden += 1
+        if hidden:
+            rows.append(("sub_more", {"agent": a, "n": hidden}))
+        return rows
+
+    @staticmethod
     def row_provider(kind, p):
         if kind == "agent":
             return p.get("provider")
-        if kind in ("sub", "sub_more"):
+        if kind in ("sub", "sub_more", "wf"):
             return p["agent"].get("provider")
         return p.get("prov") if isinstance(p, dict) else None
 
     def fit_plan(self, plan, budget):
-        """Keep the widget on screen when there are too many sessions: subagent rows go first
-        (they stay in the session's tooltip), then sessions from whichever provider shows the
+        """Keep the widget on screen when there are too many sessions: subagent and workflow rows
+        go first (they stay in the session's tooltip), then sessions from whichever provider shows the
         most, bottom (idle) first. Limit rows always stay; each provider says how many it hid."""
         h = self.row_height
         if sum(h(k) for k, _ in plan) <= budget:
             return plan
-        plan = [(k, p) for k, p in plan if k not in ("sub", "sub_more")]
+        plan = [(k, p) for k, p in plan if k not in ("sub", "sub_more", "wf")]
         total = sum(h(k) for k, _ in plan)
         hidden = {}
         while total > budget:
@@ -950,7 +985,7 @@ class Widget:
     def row_height(self, kind):
         if kind in ("limit", "limit_msg", "agent", "message"):
             return self.line + self.px(7)
-        if kind in ("sub", "sub_more", "note", "idle_toggle"):
+        if kind in ("sub", "sub_more", "wf", "note", "idle_toggle"):
             return self.sline + self.px(4)
         if kind == "sep":
             return self.px(9)
@@ -1099,19 +1134,34 @@ class Widget:
         # the session's title lives in the tooltip: there is no room for it to be readable here
         c.create_text(nx, yc, text=self.fit(self.f, name, avail), anchor="w", font=self.f, fill=ncolor)
 
-    def draw_sub(self, p, y, yc, h, W, padx, now, cols):
-        th, c, sa = self.th, self.canvas, p["sub"]
-        x = padx + self.px(4) + 2 * max(3, self.px(3.5)) + self.px(7)
-        right = " · ".join(t for t in (sa.get("model"), fmt_dur(now - (sa.get("since") or now))) if t)
+    def sub_x(self, padx, nested=False):
+        """Where a row under a session starts: below the session's name, one step further in
+        for a workflow's agents."""
+        return padx + self.px(4) + 2 * max(3, self.px(3.5)) + self.px(7) + (self.px(12) if nested else 0)
+
+    def draw_small_row(self, text, right, yc, W, padx, x):
+        th, c = self.th, self.canvas
         c.create_text(W - padx, yc, text=right, anchor="e", font=self.fs, fill=th["faint"])
         avail = W - padx - self.tw(self.fs, right) - self.px(10) - x
-        c.create_text(x, yc, anchor="w", font=self.fs, fill=th["dim"],
-                      text=self.fit(self.fs, "↳ " + (sa.get("desc") or "subagent"), avail))
+        c.create_text(x, yc, anchor="w", font=self.fs, fill=th["dim"], text=self.fit(self.fs, "↳ " + text, avail))
+
+    def draw_sub(self, p, y, yc, h, W, padx, now, cols):
+        sa = p["sub"]
+        right = " · ".join(t for t in (sa.get("model"), fmt_dur(now - (sa.get("since") or now))) if t)
+        self.draw_small_row(sa.get("desc") or "subagent", right, yc, W, padx, self.sub_x(padx, p.get("nested")))
+
+    @staticmethod
+    def flow_progress(wf):
+        return "%d/%d done" % (wf["done"], wf["total"]) if wf.get("total") else "starting"
+
+    def draw_wf(self, p, y, yc, h, W, padx, now, cols):
+        wf = p["wf"]
+        right = self.flow_progress(wf) + " · " + fmt_dur(now - (wf.get("since") or now))
+        self.draw_small_row(wf.get("name") or "workflow", right, yc, W, padx, self.sub_x(padx))
 
     def draw_sub_more(self, p, y, yc, h, W, padx, now, cols):
-        x = padx + self.px(4) + 2 * max(3, self.px(3.5)) + self.px(7)
-        self.canvas.create_text(x, yc, anchor="w", font=self.fs, fill=self.th["faint"],
-                                text="↳ +%d more subagents" % p["n"])
+        self.canvas.create_text(self.sub_x(padx), yc, anchor="w", font=self.fs, fill=self.th["faint"],
+                                text="↳ +%d more agent%s" % (p["n"], "" if p["n"] == 1 else "s"))
 
     def draw_idle_toggle(self, p, y, yc, h, W, padx, now, cols):
         x = padx + self.px(4)
@@ -1179,6 +1229,8 @@ class Widget:
             subs = a.get("subagents") or []
             if subs:
                 lines.append("%d subagent%s running" % (len(subs), "" if len(subs) == 1 else "s"))
+            for wf in a.get("workflows") or []:
+                lines.append("Workflow %s: %s" % (wf.get("name") or "workflow", self.flow_progress(wf)))
             return "\n".join(lines)
         if kind in ("sub",):
             sa = p["sub"]
@@ -1188,6 +1240,19 @@ class Widget:
                 bits.append(meta)
             bits.append("Running for " + fmt_dur(now - (sa.get("since") or now)))
             return "\n".join(bits)
+        if kind == "wf":
+            wf = p["wf"]
+            lines = ["Workflow " + (wf.get("name") or ""),
+                     ("%d of %d agents done" % (wf["done"], wf["total"]) if wf.get("total") else "Starting")
+                     + (" · phase " + wf["phase"] if wf.get("phase") else ""),
+                     "Running for " + fmt_dur(now - (wf.get("since") or now))]
+            agents = wf.get("agents") or []
+            for sa in agents[:8]:
+                lines.append("  ↳ " + " · ".join(b for b in (sa.get("desc"), sa.get("model"),
+                                                               fmt_dur(now - (sa.get("since") or now))) if b))
+            if len(agents) > 8:
+                lines.append("  +%d more" % (len(agents) - 8))
+            return "\n".join(lines)
         if kind == "idle_toggle":
             return "Click to %s idle sessions" % ("hide" if p["open"] else "show")
         if kind in ("limit_msg", "note"):
