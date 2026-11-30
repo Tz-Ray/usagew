@@ -11,8 +11,14 @@ subscription limits you've used, and every agent session running right now.
   % used and the time until it resets. It turns amber or red when the server says you're close.
 - **Live.** With the optional status line tap (below), Claude numbers update after every
   response, so you see each 1% as it happens. Codex numbers update after every Codex turn.
-  Between those updates the widget polls each provider's usage endpoint, every minute while
-  agents are working and every few minutes otherwise.
+  Between those updates the widget asks Claude's usage endpoint every minute while agents are
+  working (every few minutes if the status line already delivers every meter). It asks Codex
+  only while none of your own Codex sessions are running, because their logs already carry
+  the numbers.
+- **Light, even when busy.** Everything is cached between ticks. With 60 sessions running at
+  once (45 of them working, 180 live subagents), the collector takes about 4 ms per 2-second
+  tick, roughly 0.2% of one core. If there are more sessions than fit on the screen, the
+  provider with the most rows folds the rest into "+N more sessions".
 - **Every running agent:** each Claude Code session (terminal, VS Code, remote control,
   `claude -p`) and each Codex process. A session shows as **working**, **needs you** (waiting
   for a permission or answer) or **idle**. Its running subagents are listed under it. More than
@@ -91,12 +97,18 @@ goes up within a window. A later reset time means a newer window.
 
 ## Privacy and security
 
-- The only network calls are the two usage requests above, to Anthropic and through the Codex
-  CLI. Nothing is sent anywhere else, and there's no telemetry.
-- The Claude login token is read only to make the usage request. It's never written, logged,
+- The widget's own code makes one kind of network call: the Claude usage request above. It
+  never follows a redirect, so the token can't be forwarded anywhere else. There's no telemetry.
+- The Claude login token is read only to make that request. It's never written, logged,
   printed or refreshed: refreshing would rotate the login under Claude Code. If it has expired,
   the widget waits for Claude Code to renew it.
-- Codex credentials are never touched. The Codex CLI makes its own request.
+- The widget never reads Codex credentials. For Codex usage it starts the Codex CLI
+  (`codex app-server`) and asks it, and only while no other Codex process is running on that
+  machine. Like any Codex start, the CLI may refresh its own login and make its own network calls.
+- Session files and collector output are treated as untrusted. Snapshots are type-checked and
+  size-capped before use. **Open folder** only opens a path that is plainly an existing local
+  folder, never a file, URL or network share. Inside WSL the collector runs as `python3 -I`
+  from your home folder, so files in the launch folder can't be imported.
 - No API keys are used, and `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` are removed from the
   environment of anything the collector starts.
 - Settings and a small log live in `%APPDATA%\usagew` (Windows) or `~/.config/usagew`.
@@ -111,7 +123,9 @@ Most settings are in the right-click menu. The rest are in `settings.json`:
 | `idle_collapse` | `2` | More idle sessions than this, per provider, fold into one row |
 | `wsl` | `"auto"` | `"auto"` = every running distro, `"off"`, or a list of distro names |
 | `claude_poll_s` | `[60, 180]` | Usage endpoint interval in seconds while agents are busy / idle (30 s minimum) |
-| `codex_poll_s` | `[60, 300]` | The same for Codex |
+| `codex_poll_s` | `[60, 300]` | The same for Codex, which is only asked while none of your Codex sessions run |
+
+A value of the wrong type is ignored, and the default is used instead.
 
 ## Limitations
 
@@ -119,13 +133,15 @@ Most settings are in the right-click menu. The rest are in `settings.json`:
   meters it returns and falls back to the status line numbers.
 - One account per provider is assumed. Readings from every machine are merged.
 - On Windows, a Codex process's folder can't be read, so it's matched to its log by start time.
+- The macOS code paths (keychain login, Finder) are written but untested.
 - While the widget runs, each WSL distro it reads stays up. Its collector exits after 15 idle
   minutes so the distro can shut down, and the widget reconnects once the distro is running again.
 
 ## Development
 
 ```
-python3 -m unittest discover -s tests      # unit tests, synthetic data only
+python3 -m unittest discover -s tests      # unit tests, synthetic data only (widget tests need tkinter)
 python3 usagew/collector.py --once         # what the collector sees on this machine
 pythonw usagew\widget.pyw --demo           # made-up data, for layout checks and screenshots
+pythonw usagew\widget.pyw --demo --many    # more sessions than fit on a screen
 ```

@@ -152,8 +152,9 @@ class CodexArgs(unittest.TestCase):
                          ["C:\\a b\\codex.exe", "exec", "do it"])
 
 
-@unittest.skipUnless(C.IS_LINUX, "uses /proc to fake a live session")
-class ClaudeSessionScan(unittest.TestCase):
+class _SessionDir(unittest.TestCase):
+    """A temporary ~/.claude whose sessions point at this (live) test process."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
@@ -171,6 +172,9 @@ class ClaudeSessionScan(unittest.TestCase):
         with open(os.path.join(self.dir, "sessions", name + ".json"), "w") as fh:
             json.dump(o, fh)
 
+
+@unittest.skipUnless(C.IS_LINUX, "uses /proc to fake a live session")
+class ClaudeSessionScan(_SessionDir):
     def test_states(self):
         self.write_session("busyone", status="busy")
         self.write_session("idleone", status="idle")
@@ -205,6 +209,129 @@ class ClaudeSessionScan(unittest.TestCase):
         self.assertEqual([s["desc"] for s in agents[0]["subagents"]], ["Task a1"])
 
 
+@unittest.skipUnless(C.IS_LINUX, "uses /proc to fake a live session")
+class ClaudeSessionCaching(_SessionDir):
+    def test_title_in_long_transcript_and_later_rename(self):
+        self.write_session("long", status="busy")
+        tr = os.path.join(self.dir, "projects", "-work-long", "sid-long.jsonl")
+        os.makedirs(os.path.dirname(tr))
+        with open(tr, "w") as fh:
+            fh.write(json.dumps({"type": "ai-title", "aiTitle": "Early title"}) + "\n")
+            for _ in range(400):  # ~1.6 MB after the title
+                fh.write(json.dumps({"type": "assistant", "message": {"content": "x" * 4000}}) + "\n")
+        cs = C.ClaudeSessions(self.dir)
+        self.assertEqual(cs.scan(time.time())[0][0]["title"], "Early title")
+        with open(tr, "a") as fh:  # a rename lands in two writes; the half line must not be lost
+            line = json.dumps({"type": "custom-title", "customTitle": "Renamed"}) + "\n"
+            fh.write(line[:10])
+            fh.flush()
+            self.assertEqual(cs.scan(time.time())[0][0]["title"], "Early title")
+            fh.write(line[10:])
+        self.assertEqual(cs.scan(time.time())[0][0]["title"], "Renamed")
+
+    def test_subagents_come_and_go_between_full_listings(self):
+        self.write_session("subs", status="busy")
+        proj = os.path.join(self.dir, "projects", "-work-subs")
+        sub = os.path.join(proj, "sid-subs", "subagents")
+        os.makedirs(sub)
+        open(os.path.join(proj, "sid-subs.jsonl"), "w").close()
+
+        def add(aid, finished=False):
+            open(os.path.join(sub, "agent-%s.jsonl" % aid), "w").close()
+            meta = {"description": aid}
+            if finished:
+                meta["finished"] = True
+            with open(os.path.join(sub, "agent-%s.meta.json" % aid), "w") as fh:
+                json.dump(meta, fh)
+
+        cs = C.ClaudeSessions(self.dir)
+        now = time.time()
+        names = lambda t: [x["desc"] for x in cs.scan(t)[0][0]["subagents"]]
+        add("one")
+        self.assertEqual(names(now), ["one"])
+        add("two")
+        os.utime(sub, (now + 1, now + 1))  # make sure the folder's mtime moves even on coarse clocks
+        self.assertEqual(names(now + 1), ["one", "two"])
+        add("one", finished=True)  # marked finished: gone on the next tick, without a full listing
+        self.assertEqual(names(now + 2), ["two"])
+
+    def test_forgets_ended_sessions(self):
+        self.write_session("gone", status="busy")
+        cs = C.ClaudeSessions(self.dir)
+        cs.scan(time.time())
+        self.assertIn("sid-gone", cs.state)
+        os.remove(os.path.join(self.dir, "sessions", "gone.json"))
+        cs.scan(time.time())
+        self.assertEqual((cs.state, cs.files), ({}, {}))
+
+
+class Polling(unittest.TestCase):
+    def test_busy_polling_stops_while_readings_are_pushed(self):
+        col = C.Collector(claude_api=True, codex_api=True)
+        col.agents = [{"provider": "claude", "state": "working"}]
+        now = 10000.0
+        col.poll["claude"]["last"] = now - 90  # busy interval 60 s has passed, idle 180 s hasn't
+        self.assertTrue(col._due("claude", now))
+        col.pushed_at["claude"] = now - 5  # a full status-line reading just arrived
+        self.assertFalse(col._due("claude", now))
+        col.poll["claude"]["last"] = now - 200  # but the idle interval still applies
+        self.assertTrue(col._due("claude", now))
+
+
+class CodexPolling(unittest.TestCase):
+    def test_no_app_server_while_your_codex_runs(self):
+        col = C.Collector(claude_api=False, codex_api=True)
+        now = 10000.0
+        col.poll["codex"]["last"] = now - 3600
+        self.assertTrue(col._due("codex", now))
+        col.agents = [{"provider": "codex", "state": "idle"}]
+        self.assertFalse(col._due("codex", now))
+        col.refresh()
+        self.assertFalse(col._due("codex", now))
+
+
+class TokenNeverFollowsRedirects(unittest.TestCase):
+    def test_redirect_is_refused(self):
+        import http.server
+        import threading
+        import urllib.error
+        import urllib.request
+        seen = []
+
+        class Catch(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        catch = http.server.HTTPServer(("127.0.0.1", 0), Catch)
+
+        class Bounce(Catch):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/steal" % catch.server_port)
+                self.end_headers()
+
+        bounce = http.server.HTTPServer(("127.0.0.1", 0), Bounce)
+        for srv in (catch, bounce):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/" % bounce.server_port,
+                                         headers={"Authorization": "Bearer test-not-a-token"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                C._OPENER.open(req, timeout=5)
+            self.assertEqual(cm.exception.code, 302)
+            cm.exception.close()
+            self.assertEqual(seen, [])
+        finally:
+            for srv in (catch, bounce):
+                srv.shutdown()
+                srv.server_close()
+
+
 class Rollouts(unittest.TestCase):
     def test_turn_state_and_limits(self):
         with tempfile.TemporaryDirectory() as home:
@@ -231,6 +358,22 @@ class Rollouts(unittest.TestCase):
                                      "payload": {"type": "task_complete"}}) + "\n")
             self.assertEqual(w.scan(), [])
             self.assertFalse(w.files[path].turn_open)
+            # big output lines aren't parsed, but still count as activity
+            later = time.time() + 30
+            with open(path, "a") as fh:
+                fh.write(json.dumps({"timestamp": iso(later), "type": "response_item",
+                                     "payload": {"content": "y" * 50000}}) + "\n")
+            w.scan()
+            self.assertAlmostEqual(w.files[path].last_event, later, places=3)
+            # a new log is found at the next folder listing
+            path2 = os.path.join(d, "rollout-y.jsonl")
+            with open(path2, "w") as fh:
+                fh.write(json.dumps(lines[0]) + "\n")
+            w.scan()
+            self.assertNotIn(path2, w.files)
+            w.listed_at = 0
+            w.scan()
+            self.assertIn(path2, w.files)
 
 
 class Tap(unittest.TestCase):
@@ -241,7 +384,8 @@ class Tap(unittest.TestCase):
                 payload = {"cwd": "/private", "session_id": "s", "transcript_path": "/x",
                            "rate_limits": {"seven_day": {"used_percentage": 3, "resets_at": FUTURE}}}
                 self.assertTrue(T.save(payload))
-                saved = json.load(open(target))
+                with open(target) as fh:
+                    saved = json.load(fh)
                 self.assertEqual(set(saved), {"saved_at", "rate_limits"})
                 self.assertFalse(T.save({"rate_limits": None}))
 

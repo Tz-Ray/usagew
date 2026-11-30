@@ -13,3 +13,5 @@ settings.json
 Thumbs.db
 .vscode/
 .idea/
+.claude/
+CLAUDE.local.md

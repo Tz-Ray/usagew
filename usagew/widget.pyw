@@ -17,6 +17,7 @@ import logging
 import logging.handlers
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -72,10 +73,29 @@ def load_settings():
         with open(SETTINGS_FILE, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
-            s.update({k: v for k, v in data.items() if k in DEFAULTS})
+            s.update({k: v for k, v in data.items() if k in DEFAULTS and setting_ok(k, v)})
     except (OSError, ValueError):
         pass
     return s
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def setting_ok(k, v):
+    d = DEFAULTS[k]
+    if k in ("x", "y_edge"):
+        return v is None or _is_num(v)
+    if k.endswith("_poll_s"):
+        return isinstance(v, list) and len(v) == 2 and all(_is_num(n) and n > 0 for n in v)
+    if k == "wsl":
+        return v in ("auto", "off") or (isinstance(v, list) and all(isinstance(n, str) for n in v))
+    if isinstance(d, bool):
+        return isinstance(v, bool)
+    if _is_num(d):
+        return _is_num(v) and v > 0
+    return isinstance(v, str)
 
 
 def save_settings(s):
@@ -199,15 +219,46 @@ def severity_color(row, th):
     return None
 
 
-def wsl_unc(host, path):
-    if not path:
+def system_exe(*parts):
+    """Full path of a Windows system program, so a same-named file in the current folder
+    can't stand in for it."""
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    for sub in ("System32", "Sysnative"):  # Sysnative: the real System32, seen from 32-bit Python
+        path = os.path.join(root, sub, *parts)
+        if os.path.exists(path):
+            return path
+    return parts[-1]
+
+
+WSL_EXE = system_exe("wsl.exe") if IS_WIN else "wsl.exe"
+POWERSHELL_EXE = system_exe("WindowsPowerShell", "v1.0", "powershell.exe") if IS_WIN else "powershell.exe"
+
+
+def safe_folder(host, cwd):
+    """A session's folder as a local path, only if it plainly is an existing folder. The path
+    comes from session files, and a click must never run a file, a URL or a remote share."""
+    if not isinstance(cwd, str) or not cwd or "\0" in cwd or len(cwd) > 1024:
         return None
-    if host.startswith("WSL ") and IS_WIN:
-        return "\\\\wsl.localhost\\" + host[4:] + path.replace("/", "\\")
-    return path
+    if IS_WIN and host.startswith("WSL "):
+        distro = host[4:]
+        if not re.fullmatch(r"[\w.-]+", distro) or not cwd.startswith("/") or "\\" in cwd \
+                or ".." in cwd.split("/"):
+            return None
+        path = "\\\\wsl.localhost\\" + distro + cwd.replace("/", "\\")
+    elif IS_WIN:
+        if not re.match(r"[A-Za-z]:[\\/]", cwd) or ".." in re.split(r"[\\/]", cwd):
+            return None  # drive paths only: no UNC shares, URLs or relative paths
+        path = cwd
+    else:
+        if not cwd.startswith("/"):
+            return None
+        path = cwd
+    return path if os.path.isdir(path) else None
 
 
 # --------------------------------------------------------------------------- data sources
+
+MAX_LINE = 1 << 20  # one snapshot per line; real ones are a few KB
 
 BOOT = ("import sys;n=int(sys.stdin.buffer.readline());"
         "exec(compile(sys.stdin.buffer.read(n),'usagew-collector','exec'),{'__name__':'__main__'})")
@@ -240,9 +291,6 @@ class LocalSource:
     def refresh(self):
         self.col.refresh()
 
-    def hint(self, claude, codex):
-        self.col.hint = {"claude": claude, "codex": codex}
-
     def alive(self):
         return True
 
@@ -256,7 +304,6 @@ class WslSource:
         self.proc = None
         self.started = 0.0
         self.ready = False       # the collector source has been handed over; commands may follow
-        self.last_hint = None
         self.lock = threading.Lock()
         cp, xp = settings["claude_poll_s"], settings["codex_poll_s"]
         self.args = ["--stream", "--control-stdin", "--exit-when-idle", "900",
@@ -270,7 +317,7 @@ class WslSource:
         except OSError:
             log.exception("cannot read collector.py")
             return False
-        cmd = ["wsl.exe", "-d", self.distro, "-e", "python3", "-u", "-c", BOOT] + self.args
+        cmd = [WSL_EXE, "-d", self.distro, "--cd", "~", "-e", "python3", "-I", "-u", "-c", BOOT] + self.args
         try:
             self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, creationflags=C.NO_WINDOW)
@@ -290,15 +337,20 @@ class WslSource:
             proc.stdin.write(str(len(src)).encode() + b"\n" + src)
             proc.stdin.flush()
             self.ready = True
-            if self.last_hint is not None:
-                self.hint(*self.last_hint)
         except OSError:
             pass
         try:
-            for raw in proc.stdout:
+            while True:
+                raw = proc.stdout.readline(MAX_LINE)
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):  # far bigger than any real snapshot: skip it
+                    while raw and not raw.endswith(b"\n"):
+                        raw = proc.stdout.readline(MAX_LINE)
+                    continue
                 try:
                     snap = json.loads(raw.decode("utf-8", "replace"))
-                except ValueError:
+                except Exception:  # deep nesting raises RecursionError, not ValueError
                     continue
                 if isinstance(snap, dict):
                     self.q.put((self.key, snap))
@@ -324,10 +376,6 @@ class WslSource:
     def refresh(self):
         self.send({"cmd": "refresh"})
 
-    def hint(self, claude, codex):
-        self.last_hint = (claude, codex)
-        self.send({"cmd": "activity", "claude": claude, "codex": codex})
-
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
@@ -347,7 +395,7 @@ class WslSource:
 def running_wsl_distros():
     """Names of WSL distros that are already running (never boots one)."""
     try:
-        out = subprocess.run(["wsl.exe", "-l", "--running", "-q"], capture_output=True, timeout=15,
+        out = subprocess.run([WSL_EXE, "-l", "--running", "-q"], capture_output=True, timeout=15,
                              creationflags=C.NO_WINDOW).stdout
     except (OSError, subprocess.SubprocessError):
         return []
@@ -359,6 +407,8 @@ def running_wsl_distros():
 class WslManager:
     """Keeps one collector per running distro; restarts with backoff; never wakes a stopped one."""
 
+    CHECK_EVERY_S = 180
+
     def __init__(self, q, settings):
         self.q, self.settings = q, settings
         self.sources = {}
@@ -367,10 +417,14 @@ class WslManager:
         self.running = []
         self.checking = False
         self.last_check = 0.0
+        self.exited_at = {}
 
     def poll(self):
         now = time.time()
-        if not self.checking and now - self.last_check > 60:
+        # a collector that ended needs a fresh list before it is restarted: starting one in a
+        # distro that has shut down meanwhile would boot it again
+        recheck = any(t >= self.last_check and now >= self.retry_at.get(d, 0) for d, t in self.exited_at.items())
+        if not self.checking and (now - self.last_check > self.CHECK_EVERY_S or recheck):
             self.checking = True
             threading.Thread(target=self._check, daemon=True).start()
         mode = self.settings.get("wsl", "auto")
@@ -396,7 +450,8 @@ class WslManager:
                     self.failures[d] = 0 if now - src.started > 120 else self.failures.get(d, 0) + 1
                     self.retry_at[d] = now + min(600, 10 * (2 ** self.failures[d]))
                 src.proc = None
-            if now < self.retry_at.get(d, 0):
+                self.exited_at[d] = now
+            if now < self.retry_at.get(d, 0) or self.exited_at.get(d, -1) >= self.last_check:
                 continue
             src = src or WslSource(self.q, d, self.settings)
             self.sources[d] = src
@@ -421,76 +476,77 @@ class WslManager:
             s.stop()
 
 
-class DemoSource:
-    """Made-up data for screenshots and layout checks (`widget.pyw --demo`): a Pro/Max-style
-    account (5-hour window, then the week) and sessions in every state."""
-    key = "demo"
-
-    def __init__(self, q):
-        self.q = q
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self):
-        t0 = time.time()
-        while True:
-            self.q.put((self.key, self.snapshot(time.time(), t0)))
-            time.sleep(2)
-
-    @staticmethod
-    def snapshot(now, t0):
-        grow = min(30.0, (now - t0) / 6.0)  # the 5h meter creeps up so live updates are visible
-
-        def row(prov, key, label, pct, left_s, window_s, sev=None, order=0):
-            return {"provider": prov, "key": key, "label": label, "pct": pct, "resets_at": now + left_s,
-                    "window_s": window_s, "severity": sev, "as_of": now, "source": "api", "order": order}
-
-        five = 58.0 + grow
-        claude_rows = [
-            row("claude", "claude:session", "5h", five, 2 * 3600 + 14 * 60, 5 * 3600,
-                "critical" if five >= 90 else "warning" if five >= 75 else "normal", 0),
-            row("claude", "claude:weekly_all", "Week", 31.0, 4 * 86400 + 3 * 3600, 7 * 86400, "normal", 100),
-        ]
-        codex_rows = [
-            row("codex", "codex:codex:300", "5h", 12.0, 3 * 3600 + 40 * 60, 5 * 3600, None, 300),
-            row("codex", "codex:codex:10080", "Week", 81.0, 2 * 86400 + 5 * 3600, 7 * 86400, None, 10080),
-        ]
-
-        def agent(prov, name, state, since_s, subs=(), kind="interactive"):
-            return {"provider": prov, "id": "%s:%s" % (prov, name), "name": name, "title": None,
-                    "cwd": "/home/demo/" + name, "state": state, "detail": None, "since": now - since_s,
-                    "started": now - since_s - 600, "kind": kind, "entry": "cli", "remote": False,
-                    "subagents": [{"desc": d, "type": "general-purpose", "model": m, "since": now - s, "last": now}
-                                  for d, m, s in subs]}
-
-        agents = [
-            agent("claude", "api-server", "working", 760, [("Review auth middleware", "sonnet", 95),
-                                                           ("Find flaky tests", "haiku", 40)]),
-            agent("claude", "docs-site", "waiting", 75),
-            agent("claude", "mobile-app", "idle", 2 * 3600),
-            agent("claude", "infra", "idle", 5 * 3600),
-            agent("claude", "notebooks", "idle", 26 * 3600),
-            agent("codex", "data-pipeline", "working", 310),
-            agent("codex", "scripts", "working", 45, kind="exec"),
-        ]
-        status = {"ok": True, "msg": None, "quiet": False, "last_ok": now, "source": "api"}
-        return {"v": C.SCHEMA, "host": "Demo", "ts": now, "present": {"claude": True, "codex": True},
-                "providers": {"claude": dict(status, rows=claude_rows),
-                              "codex": dict(status, rows=codex_rows, plan=None, note=None)},
-                "agents": agents}
-
-    def refresh(self):
-        pass
-
-    def hint(self, claude, codex):
-        pass
-
-    def alive(self):
-        return True
-
-
 # --------------------------------------------------------------------------- merged model
 
 AGENT_TTL_S = 120  # agents from a source we haven't heard from in this long are dropped
+LOCAL_HOST = C.host_label()
+
+
+def source_host(key):
+    """Which machine a source is: decided here, never taken from what the source says."""
+    if key == "local":
+        return LOCAL_HOST
+    if key.startswith("wsl:"):
+        return "WSL " + key[4:]
+    return key.capitalize()
+
+
+def _txt(v, cap=200):
+    if isinstance(v, str):
+        return v[:cap]
+    if _is_num(v):
+        return str(v)
+    return None
+
+
+def _clean_row(r, prov):
+    if not isinstance(r, dict) or not isinstance(r.get("key"), str) or C.num(r.get("pct")) is None:
+        return None
+    return {"provider": prov, "key": r["key"][:120], "label": _txt(r.get("label"), 60) or "?",
+            "pct": max(0.0, min(C.num(r["pct"]), 999.0)), "resets_at": C.num(r.get("resets_at")),
+            "window_s": C.num(r.get("window_s")), "severity": _txt(r.get("severity"), 20),
+            "kind": _txt(r.get("kind"), 40), "scope": _txt(r.get("scope"), 60),
+            "as_of": C.num(r.get("as_of")) or 0.0, "source": _txt(r.get("source"), 20),
+            "order": C.num(r.get("order")) or 0.0}
+
+
+def _clean_agent(a):
+    if not isinstance(a, dict) or a.get("provider") not in ("claude", "codex"):
+        return None
+    subs = a.get("subagents") if isinstance(a.get("subagents"), list) else []
+    return {"provider": a["provider"], "id": _txt(a.get("id"), 160), "pid": C.num(a.get("pid")),
+            "name": _txt(a.get("name"), 80) or "session", "title": _txt(a.get("title")),
+            "cwd": _txt(a.get("cwd"), 1024), "state": _txt(a.get("state"), 20),
+            "detail": _txt(a.get("detail"), 60), "since": C.num(a.get("since")),
+            "started": C.num(a.get("started")), "kind": _txt(a.get("kind"), 20),
+            "entry": _txt(a.get("entry"), 20), "remote": a.get("remote") is True,
+            "subagents": [{"desc": _txt(sa.get("desc")) or "subagent", "type": _txt(sa.get("type"), 60),
+                           "model": _txt(sa.get("model"), 60), "since": C.num(sa.get("since"))}
+                          for sa in subs[:50] if isinstance(sa, dict)]}
+
+
+def clean_snapshot(snap):
+    """Keep only well-formed fields of the expected types, with sane sizes. Snapshots come from
+    session files and other programs' output, so nothing in them is trusted to be well formed."""
+    if not isinstance(snap, dict):
+        return None
+    if snap.get("empty") is True:
+        return {"empty": True}
+    present = snap.get("present") if isinstance(snap.get("present"), dict) else {}
+    providers = {}
+    for prov, _ in PROVIDERS:
+        p = (snap.get("providers") or {}).get(prov) if isinstance(snap.get("providers"), dict) else None
+        if not isinstance(p, dict):
+            continue
+        rows = p.get("rows") if isinstance(p.get("rows"), list) else []
+        providers[prov] = {
+            "ok": p.get("ok") if p.get("ok") in (True, False) else None, "msg": _txt(p.get("msg"), 160),
+            "quiet": p.get("quiet") is True, "last_ok": C.num(p.get("last_ok")),
+            "source": _txt(p.get("source"), 20), "plan": _txt(p.get("plan"), 40), "note": _txt(p.get("note"), 120),
+            "rows": [r for r in (_clean_row(r, prov) for r in rows[:20]) if r]}
+    agents = snap.get("agents") if isinstance(snap.get("agents"), list) else []
+    return {"present": {prov: present.get(prov) is True for prov, _ in PROVIDERS}, "providers": providers,
+            "agents": [a for a in (_clean_agent(a) for a in agents[:300]) if a]}
 
 
 def merge_snapshots(snaps, now):
@@ -512,7 +568,7 @@ def merge_snapshots(snaps, now):
             if lo and (info["last_ok"] is None or lo > info["last_ok"]):
                 info["last_ok"], info["source"] = lo, p.get("source")
             if p.get("ok") is False and not p.get("quiet") and p.get("msg"):
-                info["errors"].append((snap.get("host") or key, p["msg"]))
+                info["errors"].append((source_host(key), p["msg"]))
             info["plan"] = info["plan"] or p.get("plan")
             info["note"] = info["note"] or p.get("note")
         info["rows"] = store.list()
@@ -526,7 +582,7 @@ def merge_snapshots(snaps, now):
             continue
         for a in snap.get("agents") or []:
             a = dict(a)
-            a["host"] = snap.get("host") or key
+            a["host"] = source_host(key)
             agents.append(a)
             hosts.add(a["host"])
     agents.sort(key=lambda a: (STATE_RANK.get(a.get("state"), 2), -(a.get("since") or 0)))
@@ -550,7 +606,6 @@ class Widget:
         self.tip = None
         self.tip_job = None
         self.drag = None
-        self.last_hint = None
         self.size = (0, 0)
         self.hwnd = None
 
@@ -586,7 +641,8 @@ class Widget:
             c.bind("<Button-2>", self.on_menu)
 
         if DEMO:
-            self.local, self.wsl = DemoSource(self.q), None
+            import demo
+            self.local, self.wsl = demo.DemoSource(self.q, many="--many" in sys.argv[1:]), None
         else:
             self.local = LocalSource(self.q, self.settings)
             self.wsl = WslManager(self.q, self.settings) if IS_WIN else None
@@ -629,6 +685,17 @@ class Widget:
         self.fs = tkfont.Font(root=self.root, family=fam, size=max(7, size - 1))
         self.line = self.f.metrics("linespace")
         self.sline = self.fs.metrics("linespace")
+        self._widths = {}
+
+    def tw(self, font, text):
+        """Width of text in font, cached."""
+        key = (str(font), text)
+        w = self._widths.get(key)
+        if w is None:
+            if len(self._widths) > 5000:
+                self._widths.clear()
+            w = self._widths[key] = font.measure(text)
+        return w
 
     def px(self, v):
         return int(round(v * self.S))
@@ -726,6 +793,10 @@ class Widget:
         try:
             while True:
                 key, snap = self.q.get_nowait()
+                if snap is not None:
+                    snap = clean_snapshot(snap)
+                    if snap is None:
+                        continue
                 if snap is None:
                     old = self.snaps.get(key)
                     if old:  # keep its limit readings, forget its agents
@@ -748,12 +819,6 @@ class Widget:
     def recompute(self):
         now = time.time()
         self.providers, self.agents, self.multi_host = merge_snapshots(self.snaps, now)
-        hint = (any(a["provider"] == "claude" and a.get("state") in ("working", "waiting") for a in self.agents),
-                any(a["provider"] == "codex" and a.get("state") in ("working", "waiting") for a in self.agents))
-        if hint != self.last_hint:
-            self.last_hint = hint
-            for src in self.sources():
-                src.hint(*hint)
 
     def sources(self):
         out = [self.local]
@@ -769,8 +834,8 @@ class Widget:
         try:
             if self.wsl:
                 self.wsl.poll()
-            if self.settings["theme"] == "auto" and self.apply_theme():
-                pass
+            if self.settings["theme"] == "auto":
+                self.apply_theme()
             self.recompute()
             self.render()
             self.keep_on_top()
@@ -784,12 +849,12 @@ class Widget:
         text = text or ""
         if width <= 0:
             return ""
-        if font.measure(text) <= width:
+        if self.tw(font, text) <= width:
             return text
         lo, hi = 0, len(text)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if font.measure(text[:mid].rstrip() + "…") <= width:
+            if self.tw(font, text[:mid].rstrip() + "…") <= width:
                 lo = mid
             else:
                 hi = mid - 1
@@ -846,6 +911,42 @@ class Widget:
                 out.append(("idle_toggle", {"prov": prov, "n": len(idle), "open": False}))
         return out
 
+    @staticmethod
+    def row_provider(kind, p):
+        if kind == "agent":
+            return p.get("provider")
+        if kind in ("sub", "sub_more"):
+            return p["agent"].get("provider")
+        return p.get("prov") if isinstance(p, dict) else None
+
+    def fit_plan(self, plan, budget):
+        """Keep the widget on screen when there are too many sessions: subagent rows go first
+        (they stay in the session's tooltip), then sessions from whichever provider shows the
+        most, bottom (idle) first. Limit rows always stay; each provider says how many it hid."""
+        h = self.row_height
+        if sum(h(k) for k, _ in plan) <= budget:
+            return plan
+        plan = [(k, p) for k, p in plan if k not in ("sub", "sub_more")]
+        total = sum(h(k) for k, _ in plan)
+        hidden = {}
+        while total > budget:
+            rows = {}
+            for i, (k, p) in enumerate(plan):
+                if k == "agent":
+                    rows.setdefault(p.get("provider"), []).append(i)
+            if not rows:
+                break
+            prov = max(rows, key=lambda q: len(rows[q]))
+            plan.pop(rows[prov][-1])
+            total -= h("agent") - (0 if prov in hidden else h("note"))
+            hidden[prov] = hidden.get(prov, 0) + 1
+        for prov, n in hidden.items():  # right under that provider's last visible session
+            mine = [i for i, (k, p) in enumerate(plan) if self.row_provider(k, p) == prov]
+            last = max([i for i in mine if plan[i][0] == "agent"] or mine)
+            plan.insert(last + 1, ("note", {"prov": prov, "warn": False,
+                                            "text": "+%d more session%s" % (n, "" if n == 1 else "s")}))
+        return plan
+
     def row_height(self, kind):
         if kind in ("limit", "limit_msg", "agent", "message"):
             return self.line + self.px(7)
@@ -867,11 +968,11 @@ class Widget:
         # column geometry for limit rows
         limit_rows = [p for k, p in plan if k == "limit"]
         titles = [t for _, t in PROVIDERS]
-        prov_w = max(self.fb.measure(t) for t in titles) + self.px(10)
-        label_w = max([self.f.measure(p["row"]["label"]) for p in limit_rows] + [self.f.measure("Week")]) + self.px(10)
-        pct_w = self.fb.measure("100%")
+        prov_w = max(self.tw(self.fb, t) for t in titles) + self.px(10)
+        label_w = max([self.tw(self.f, p["row"]["label"]) for p in limit_rows] + [self.tw(self.f, "Week")]) + self.px(10)
+        pct_w = self.tw(self.fb, "100%")
         resets = [self.reset_text(p["row"], now) for p in limit_rows]
-        reset_w = max([self.f.measure(t) for t in resets] + [self.f.measure("6d 23h")])
+        reset_w = max([self.tw(self.f, t) for t in resets] + [self.tw(self.f, "6d 23h")])
         min_bar = self.px(56)
         need = padx * 2 + prov_w + label_w + min_bar + self.px(8) + pct_w + self.px(10) + reset_w
         W = max(W, need)
@@ -880,21 +981,10 @@ class Widget:
         bar0 = padx + prov_w + label_w
         bar1 = x_pct - pct_w - self.px(8)
 
-        # height, then trim from the bottom if taller than the screen
         wl, wt, wr, wb = self.work_area()
-        max_h = int((wb - wt) * 0.9)
+        plan = self.fit_plan(plan, int((wb - wt) * 0.9) - pady * 2)
         heights = [self.row_height(k) for k, _ in plan]
-        total = pady * 2 + sum(heights)
-        hidden = 0
-        while total > max_h and len(plan) > 1 and plan[-1][0] in ("agent", "sub", "sub_more", "idle_toggle"):
-            k, _ = plan.pop()
-            total -= heights.pop()
-            hidden += 1 if k == "agent" else 0
-        if hidden:
-            plan.append(("note", {"text": "+%d more sessions" % hidden, "warn": False}))
-            heights.append(self.row_height("note"))
-            total += heights[-1]
-        H = total
+        H = pady * 2 + sum(heights)
 
         self.rows = []
         y = pady
@@ -903,9 +993,12 @@ class Widget:
             if self.hover is not None and self.hover[0] == y and kind in ("agent", "idle_toggle", "limit"):
                 c.create_rectangle(self.px(3), y, W - self.px(3), y + h, fill=th["hover"], width=0)
             draw = getattr(self, "draw_" + kind, None)
-            if draw:
-                draw(p, y, yc, h, W, padx, now, dict(prov_w=prov_w, label_w=label_w, bar0=bar0,
-                                                       bar1=bar1, x_pct=x_pct, x_reset=x_reset))
+            try:
+                if draw:
+                    draw(p, y, yc, h, W, padx, now, dict(prov_w=prov_w, label_w=label_w, bar0=bar0,
+                                                           bar1=bar1, x_pct=x_pct, x_reset=x_reset))
+            except Exception:  # one odd row must not blank the rest
+                log.exception("could not draw a %s row", kind)
             self.rows.append((y, y + h, kind, p))
             y += h
 
@@ -996,7 +1089,7 @@ class Widget:
         rcolor = th["warn"] if state == "waiting" else (th["faint"] if state == "idle" else th["dim"])
         c.create_text(W - padx, yc, text=right, anchor="e", font=self.f, fill=rcolor)
         nx = x + 2 * r + self.px(7)
-        avail = W - padx - self.f.measure(right) - self.px(10) - nx
+        avail = W - padx - self.tw(self.f, right) - self.px(10) - nx
         name = a.get("name") or "session"
         if a.get("kind") in ("exec", "headless"):
             name += " (exec)" if a["provider"] == "codex" else " (-p)"
@@ -1011,7 +1104,7 @@ class Widget:
         x = padx + self.px(4) + 2 * max(3, self.px(3.5)) + self.px(7)
         right = " · ".join(t for t in (sa.get("model"), fmt_dur(now - (sa.get("since") or now))) if t)
         c.create_text(W - padx, yc, text=right, anchor="e", font=self.fs, fill=th["faint"])
-        avail = W - padx - self.fs.measure(right) - self.px(10) - x
+        avail = W - padx - self.tw(self.fs, right) - self.px(10) - x
         c.create_text(x, yc, anchor="w", font=self.fs, fill=th["dim"],
                       text=self.fit(self.fs, "↳ " + (sa.get("desc") or "subagent"), avail))
 
@@ -1275,14 +1368,15 @@ class Widget:
             m.grab_release()
 
     def open_folder(self, a):
-        path = wsl_unc(a.get("host") or "", a.get("cwd"))
+        path = safe_folder(a.get("host") or "", a.get("cwd"))
         if not path:
+            log.info("not opening the session folder: not a plain local folder")
             return
         try:
             if IS_WIN:
-                os.startfile(path)  # noqa: S606 - opens Explorer on the session's folder
+                os.startfile(path, "explore")  # noqa: S606 - Explorer on a folder checked above
             elif IS_MAC:
-                subprocess.Popen(["open", path])
+                subprocess.Popen(["open", "-R", path])  # reveal; "open" would launch an .app folder
             else:
                 subprocess.Popen(["xdg-open", path])
         except OSError:
@@ -1314,7 +1408,7 @@ class Widget:
               "$s.TargetPath=$env:USAGEW_TARGET;$s.Arguments=$env:USAGEW_ARGS;"
               "$s.WorkingDirectory=$env:USAGEW_WD;$s.Description='usagew usage widget';$s.Save()")
         try:
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
+            subprocess.run([POWERSHELL_EXE, "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
                            creationflags=C.NO_WINDOW, timeout=30, capture_output=True)
         except (OSError, subprocess.SubprocessError):
             log.info("could not create startup shortcut")

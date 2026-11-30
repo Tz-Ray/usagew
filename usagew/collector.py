@@ -318,7 +318,7 @@ def pid_alive(pid, proc_start=None, pid_domain=None):
 
 
 def process_table():
-    """{pid: {"ppid", "name", "start"}} for the local machine (Linux and Windows only)."""
+    """{pid: {"ppid", "name"}} for the local machine (Linux and Windows only)."""
     table = {}
     if IS_LINUX:
         try:
@@ -328,17 +328,19 @@ def process_table():
         for n in names:
             if not n.isdigit():
                 continue
-            pid = int(n)
             try:
-                with open("/proc/%d/comm" % pid) as fh:
-                    comm = fh.read().strip()
+                fd = os.open("/proc/%s/comm" % n, os.O_RDONLY)
+                try:
+                    comm = os.read(fd, 64)
+                finally:
+                    os.close(fd)
             except OSError:
                 continue
-            table[pid] = {"name": comm, "ppid": None, "start": None}
+            table[int(n)] = {"name": comm.decode("utf-8", "replace").strip(), "ppid": None}
         return table
     if IS_WIN:
         for pid, ppid, exe in win_processes():
-            table[pid] = {"name": exe.lower(), "ppid": ppid, "start": None}
+            table[pid] = {"name": exe.lower(), "ppid": ppid}
     return table
 
 
@@ -349,6 +351,23 @@ def linux_cmdline(pid):
     except OSError:
         return None
     return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def linux_rollout_fds(pid):
+    """Codex rollout logs a process has open."""
+    out = []
+    try:
+        fds = os.listdir("/proc/%d/fd" % pid)
+    except OSError:
+        return out
+    for fd in fds:
+        try:
+            target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+        except OSError:
+            continue
+        if "/rollout-" in target and target.endswith(".jsonl"):
+            out.append(target)
+    return out
 
 
 def linux_has_marker(pid):
@@ -614,7 +633,7 @@ def claude_access_token():
         data = read_json(path)
     elif IS_MAC:
         try:
-            out = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            out = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
                                  capture_output=True, text=True, timeout=10)
             if out.returncode == 0:
                 data = json.loads(out.stdout)
@@ -638,6 +657,14 @@ class PollError(Exception):
         self.quiet = quiet  # "nothing to do on this machine", not a problem worth showing
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # the login token goes to the usage endpoint and nowhere else
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def fetch_claude_usage():
     token, expires = claude_access_token()
     if not token:
@@ -651,7 +678,7 @@ def fetch_claude_usage():
         "User-Agent": USER_AGENT,
     })
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _OPENER.open(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
@@ -735,9 +762,8 @@ def find_codex_command():
                 return [real]
         elif not _is_script(real):
             return [real]
-    for cand in cands:  # last resort: a node shim (we add node's folder to PATH when running it)
-        if not IS_WIN:
-            return [cand]
+    if cands and not IS_WIN:  # last resort: a node shim (we add node's folder to PATH when running it)
+        return [cands[0]]
     return None
 
 
@@ -754,8 +780,7 @@ def _child_env(extra_path=None):
 # --------------------------------------------------------------------------- Codex rollouts
 
 class RolloutFile:
-    __slots__ = ("path", "offset", "partial", "meta", "turn_open", "waiting", "last_event",
-                 "last_limits", "last_limits_ts", "first_ts")
+    __slots__ = ("path", "offset", "partial", "meta", "turn_open", "waiting", "last_event")
 
     def __init__(self, path):
         self.path = path
@@ -765,19 +790,22 @@ class RolloutFile:
         self.turn_open = False
         self.waiting = False
         self.last_event = None
-        self.last_limits = None
-        self.last_limits_ts = None
-        self.first_ts = None
+
+
+_TS_PREFIX = re.compile(rb'\s*\{\s*"timestamp"\s*:\s*"([^"]{10,40})"')
 
 
 class RolloutWatcher:
     """Tails recently written Codex rollout logs: turn state and the rate limits each turn logs."""
 
     FIRST_READ_TAIL = 512 * 1024
+    LIST_EVERY_S = 15     # how often to look for new (or resumed) logs in the day folders
+    FRESH_S = 6 * 3600    # logs untouched for longer are ignored unless a running codex holds them
 
     def __init__(self, codex_home):
         self.home = codex_home
         self.files = {}
+        self.listed_at = 0.0
         self.index_mtime = None
         self.thread_names = {}
 
@@ -794,37 +822,38 @@ class RolloutWatcher:
         """Read new lines. Returns the list of (ts, rate_limits) found, oldest first."""
         now = time.time() if now is None else now
         found = []
-        paths_open = set(extra_paths)
-        paths = set(extra_paths)
-        for d in self._recent_dirs():
-            try:
-                for name in os.listdir(d):
-                    if name.startswith("rollout-") and name.endswith(".jsonl"):
-                        paths.add(os.path.join(d, name))
-            except OSError:
-                continue
-        for p in paths:
-            mt = mtime(p)
-            if mt is None:
-                continue
-            rf = self.files.get(p)
-            if rf is None:
-                if now - mt > 6 * 3600 and p not in extra_paths:
+        held = set(extra_paths)
+        for p in held:
+            if p not in self.files:
+                self.files[p] = RolloutFile(p)
+        if now - self.listed_at >= self.LIST_EVERY_S:
+            self.listed_at = now
+            for d in self._recent_dirs():
+                try:
+                    names = os.listdir(d)
+                except OSError:
                     continue
-                rf = self.files[p] = RolloutFile(p)
-            found.extend(self._read(rf))
-        for p in list(self.files):  # forget files nobody wrote to for a day, unless still open
-            mt = mtime(p)
-            if mt is None or (now - mt > 86400 and p not in paths_open):
+                for name in names:
+                    p = os.path.join(d, name)
+                    if p in self.files or not (name.startswith("rollout-") and name.endswith(".jsonl")):
+                        continue
+                    mt = mtime(p)
+                    if mt is not None and now - mt <= self.FRESH_S:
+                        self.files[p] = RolloutFile(p)
+        for p, rf in list(self.files.items()):
+            try:
+                st = os.stat(p)
+            except OSError:
                 del self.files[p]
+                continue
+            if now - st.st_mtime > 86400 and p not in held:  # nobody wrote to it for a day
+                del self.files[p]
+                continue
+            found.extend(self._read(rf, st.st_size))
         found.sort(key=lambda x: x[0])
         return found
 
-    def _read(self, rf):
-        try:
-            size = os.path.getsize(rf.path)
-        except OSError:
-            return []
+    def _read(self, rf, size):
         if size < rf.offset:  # truncated / replaced
             rf.offset, rf.partial = 0, b""
         if size == rf.offset:
@@ -852,6 +881,13 @@ class RolloutWatcher:
         return out
 
     def _event(self, rf, line, out):
+        if b'"event_msg"' not in line and b'"session_meta"' not in line:
+            # model output and tool results: big, and all we need from them is the time
+            m = _TS_PREFIX.match(line)
+            ts = parse_ts(m.group(1).decode("ascii", "replace")) if m else None
+            if ts:
+                rf.last_event = ts
+            return
         line = line.strip()
         if not line:
             return
@@ -869,7 +905,6 @@ class RolloutWatcher:
                        "originator": p.get("originator"), "ts": parse_ts(p.get("timestamp")) or ts}
             return
         if ts:
-            rf.first_ts = rf.first_ts or ts
             rf.last_event = ts
         if typ != "event_msg":
             return
@@ -883,7 +918,6 @@ class RolloutWatcher:
         elif pt in ("exec_command_begin", "agent_message", "agent_reasoning", "patch_apply_begin"):
             rf.waiting = False
         if pt == "token_count" and isinstance(p.get("rate_limits"), dict):
-            rf.last_limits, rf.last_limits_ts = p["rate_limits"], ts
             out.append((ts or time.time(), p["rate_limits"]))
 
     def thread_name(self, thread_id):
@@ -913,86 +947,144 @@ class RolloutWatcher:
 
 # "shell" is what Claude Code writes for an idle session whose prompt is in shell (!) mode
 _CLAUDE_IDLE_STATUSES = ("idle", "shell", "")
+_SID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 class ClaudeSessions:
+    """Live Claude Code sessions from the session registry, with titles and running subagents.
+
+    Everything is cached between ticks, so the cost per tick stays small with many sessions:
+    a session file is parsed again only when it changes, a transcript is read only where it
+    grew, and a subagent folder is fully listed only when it changes (or every 15 s)."""
+
+    LOCATE_EVERY_S, GLOB_EVERY_S = 10, 60
+    SUB_FULL_EVERY_S = 15
+    TITLE_HEAD = TITLE_TAIL = 256 * 1024
+    TITLE_STEP_MAX = 1024 * 1024
+
     def __init__(self, claude_dir):
         self.dir = claude_dir
-        self.paths = {}    # session id -> (transcript path or None, subagent dir or None, checked_at)
-        self.titles = {}   # session id -> (transcript mtime, title)
+        self.files = {}  # session file -> ((mtime, size), parsed)
+        self.state = {}  # session id -> dict of what we've learned about it
 
-    def _locate(self, sid, now):
-        cached = self.paths.get(sid)
-        if cached and (cached[0] and cached[1] or now - cached[2] < 30):
-            return cached[0], cached[1]
+    def _locate(self, s, sid, cwd, now):
+        if s.get("transcript") or now - s.get("located_at", -1e9) < self.LOCATE_EVERY_S:
+            return s.get("transcript")
+        s["located_at"] = now
         proj = os.path.join(self.dir, "projects")
-        tr = glob.glob(os.path.join(proj, "*", sid + ".jsonl"))
-        sd = glob.glob(os.path.join(proj, "*", sid, "subagents"))
-        val = (tr[0] if tr else None, sd[0] if sd else None, now)
-        self.paths[sid] = val
-        return val[0], val[1]
+        tr = None
+        if cwd:  # Claude Code names the project folder after the cwd, non-alphanumerics as "-"
+            guess = os.path.join(proj, re.sub(r"[^A-Za-z0-9]", "-", str(cwd)), sid + ".jsonl")
+            tr = guess if os.path.isfile(guess) else None
+        if tr is None and now - s.get("globbed_at", -1e9) >= self.GLOB_EVERY_S:
+            s["globbed_at"] = now
+            found = glob.glob(os.path.join(proj, "*", sid + ".jsonl"))
+            tr = found[0] if found else None
+        s["transcript"] = tr
+        return tr
 
-    def _title(self, sid, transcript):
-        if not transcript:
-            return None
-        mt = mtime(transcript)
-        cached = self.titles.get(sid)
-        if cached and cached[0] == mt:
-            return cached[1]
-        title = custom = None
+    def _title(self, s, transcript):
         try:
             size = os.path.getsize(transcript)
-            with open(transcript, "rb") as fh:
-                fh.seek(max(0, size - 256 * 1024))
-                chunk = fh.read()
         except OSError:
-            chunk = b""
-        for line in chunk.split(b"\n"):
-            if b'-title"' not in line:
-                continue
-            try:
-                o = json.loads(line.decode("utf-8", "replace"))
-            except ValueError:
-                continue
-            if not isinstance(o, dict):
-                continue
-            if o.get("type") == "custom-title":
-                custom = o.get("customTitle") or o.get("title") or custom
-            elif o.get("type") == "ai-title":
-                title = o.get("aiTitle") or o.get("title") or title
-        result = custom or title or (cached[1] if cached else None)
-        self.titles[sid] = (mt, result)
-        return result
-
-    def _subagents(self, subdir, now):
-        if not subdir:
-            return []
-        out = []
+            s["transcript"] = None  # moved or deleted: look for it again
+            return s.get("custom") or s.get("ai")
+        off = s.get("title_off")
+        if off == size:
+            return s.get("custom") or s.get("ai")
+        if off is None or size < off:  # first look, or replaced: its start (titles are written
+            spans = [(0, min(size, self.TITLE_HEAD))]  # early) and its end (renames are appended)
+            if size > self.TITLE_HEAD:
+                spans.append((max(self.TITLE_HEAD, size - self.TITLE_TAIL), size))
+        else:  # only what was appended since last time
+            spans = [(max(off, size - self.TITLE_STEP_MAX), size)]
         try:
-            entries = os.listdir(subdir)
+            with open(transcript, "rb") as fh:
+                for a, b in spans:
+                    fh.seek(a)
+                    chunk = fh.read(b - a)
+                    cut = chunk.rfind(b"\n") + 1
+                    if b == size:
+                        s["title_off"] = a + cut  # an unfinished last line is read again next time
+                    for line in chunk[:cut].split(b"\n"):
+                        if b'-title"' in line:
+                            self._title_line(s, line)
         except OSError:
-            return out
-        names = set(entries)
-        for name in entries:
-            if not name.endswith(".jsonl"):
-                continue
+            pass
+        return s.get("custom") or s.get("ai")
+
+    @staticmethod
+    def _title_line(s, line):
+        try:
+            o = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            return
+        if not isinstance(o, dict):
+            return
+        if o.get("type") == "custom-title":
+            s["custom"] = o.get("customTitle") or o.get("title") or s.get("custom")
+        elif o.get("type") == "ai-title":
+            s["ai"] = o.get("aiTitle") or o.get("title") or s.get("ai")
+
+    def _subagents(self, s, transcript, sid, now):
+        if not transcript:
+            return []
+        subdir = os.path.join(os.path.dirname(transcript), sid, "subagents")
+        try:
+            dir_mt = os.stat(subdir).st_mtime
+        except OSError:
+            return []
+        if dir_mt != s.get("sub_dir_mt") or now - s.get("sub_full_at", -1e9) >= self.SUB_FULL_EVERY_S:
+            # new files (or a long while): look at every subagent; otherwise only the running ones
+            try:
+                names = os.listdir(subdir)
+            except OSError:
+                return []
+            s["sub_dir_mt"], s["sub_full_at"], s["sub_names"] = dir_mt, now, set(names)
+            check = [n for n in names if n.endswith(".jsonl")]
+        else:
+            check = s.get("sub_live", [])
+        metas, fresh, live, out = s.get("sub_meta", {}), [], [], []
+        for name in check:
             mt = mtime(os.path.join(subdir, name))
             if mt is None or now - mt > SUBAGENT_STALE_S:
                 continue
+            fresh.append(name)
             meta_name = name[:-len(".jsonl")] + ".meta.json"
-            meta = read_json(os.path.join(subdir, meta_name)) if meta_name in names else {}
+            meta_mt = mtime(os.path.join(subdir, meta_name)) if meta_name in s["sub_names"] else None
+            cached = metas.get(name)
+            if cached and cached[0] == meta_mt:
+                meta = cached[1]
+            else:
+                meta = read_json(os.path.join(subdir, meta_name)) if meta_mt else {}
+                metas[name] = (meta_mt, meta)
             if not isinstance(meta, dict) or meta.get("finished") is True:
                 continue
-            first = mtime(os.path.join(subdir, meta_name)) if meta_name in names else None
+            live.append(name)
             out.append({"desc": meta.get("description") or meta.get("agentType") or "subagent",
-                        "type": meta.get("agentType"), "model": meta.get("model"),
-                        "since": first or mt, "last": mt})
+                        "type": meta.get("agentType"), "model": meta.get("model"), "since": meta_mt or mt})
+        s["sub_live"] = live
+        s["sub_meta"] = {n: metas[n] for n in fresh}  # only what we may need again soon
         out.sort(key=lambda a: a["since"])
         return out
 
+    def _read_session(self, path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = (st.st_mtime, st.st_size)
+        cached = self.files.get(path)
+        if cached and cached[0] == key:
+            return cached[1]
+        o = read_json(path)
+        self.files[path] = (key, o)
+        return o
+
     def scan(self, now):
-        agents, pids = [], set()
+        agents, pids, seen_files, seen_ids = [], set(), set(), set()
         for path in glob.glob(os.path.join(self.dir, "sessions", "*.json")):
-            o = read_json(path)
+            seen_files.add(path)
+            o = self._read_session(path)
             if not isinstance(o, dict) or o.get("spare") is True:
                 continue
             pid = o.get("pid")
@@ -1000,7 +1092,10 @@ class ClaudeSessions:
                 continue
             pids.add(pid)
             sid = str(o.get("sessionId") or pid)
-            transcript, subdir = self._locate(sid, now)
+            seen_ids.add(sid)
+            s = self.state.setdefault(sid, {})
+            # the id becomes part of file paths: only plain ids are looked up
+            transcript = self._locate(s, sid, o.get("cwd"), now) if _SID_RE.fullmatch(sid) else None
             status = str(o.get("status") or "")
             waiting = o.get("waitingFor")
             detail = waiting if isinstance(waiting, str) else None
@@ -1012,18 +1107,21 @@ class ClaudeSessions:
                 state = "working"
                 if status != "busy":
                     detail = status
-            title = self._title(sid, transcript)
             agents.append({
                 "provider": "claude", "id": "claude:" + sid, "pid": pid,
                 "name": base_name(o.get("cwd")) or o.get("name") or sid[:8],
-                "session_name": o.get("name"), "title": title, "cwd": o.get("cwd"),
+                "title": self._title(s, transcript) if transcript else None, "cwd": o.get("cwd"),
                 "state": state, "detail": detail,
                 "since": parse_ts(o.get("statusUpdatedAt") or o.get("updatedAt") or o.get("startedAt")),
                 "started": parse_ts(o.get("startedAt")),
                 "kind": o.get("kind"), "entry": o.get("entrypoint"),
                 "remote": bool(o.get("bridgeSessionId")),
-                "subagents": self._subagents(subdir, now),
+                "subagents": self._subagents(s, transcript, sid, now),
             })
+        for path in [p for p in self.files if p not in seen_files]:
+            del self.files[path]
+        for sid in [k for k in self.state if k not in seen_ids]:
+            del self.state[sid]
         return agents, pids
 
 
@@ -1067,7 +1165,8 @@ class Collector:
         self.codex_cmd = None
         self.codex_cmd_checked = 0.0
         self.own_pids = set()
-        self.hint = {"claude": False, "codex": False}
+        self.procs = {}  # (pid, start) -> facts about a codex/claude process that don't change
+        self.pushed_at = {"claude": None, "codex": None}  # last full reading pushed to us (tap/rollout)
         self.status = {"claude": {"ok": None, "msg": None, "quiet": True, "last_ok": None,
                                   "source": None},
                        "codex": {"ok": None, "msg": None, "quiet": True, "last_ok": None,
@@ -1096,6 +1195,8 @@ class Collector:
             changed = self.claude.apply(rows, full, as_of)
             if self.status["claude"]["last_ok"] is None or as_of > self.status["claude"]["last_ok"]:
                 self.status["claude"].update(last_ok=as_of, source="statusline")
+        if full:  # it carried every meter, so the endpoint has nothing to add for a while
+            self.pushed_at["claude"] = as_of
         return changed
 
     def _codex_agents(self, now, table):
@@ -1108,39 +1209,25 @@ class Collector:
             if info["name"] not in exe_names or pid in own:
                 continue
             ppid = info.get("ppid")
-            cwd = None
             if IS_LINUX:
                 st = linux_stat(pid)
                 if st is None:
                     continue
                 ppid = int(st[1])
-                args = linux_cmdline(pid) or ["codex"]
-                started = linux_start_epoch(st)
-                try:
-                    cwd = os.readlink("/proc/%d/cwd" % pid)
-                except OSError:
-                    cwd = None
-                try:
-                    for fd in os.listdir("/proc/%d/fd" % pid):
-                        try:
-                            target = os.readlink("/proc/%d/fd/%s" % (pid, fd))
-                        except OSError:
-                            continue
-                        if "/rollout-" in target and target.endswith(".jsonl"):
-                            rollout_paths.append((pid, target))
-                except OSError:
-                    pass
+                key = (pid, st[19])
             else:
-                cl = win_cmdline(pid) or "codex"
-                args = _split_win_cmdline(cl)
-                ft = win_creation_filetime(pid)
-                started = filetime_to_epoch(ft) if ft else None
+                key = (pid, win_creation_filetime(pid))
+            c = self._proc_facts(key, now)
+            if IS_LINUX and now - c["fds_at"] >= 10:  # the open log changes only with a new thread
+                c["fds_at"], c["fds"] = now, linux_rollout_fds(pid)
+            rollout_paths.extend((pid, path) for path in c.get("fds", ()))
+            args, started, cwd = c["args"], c["started"], c["cwd"]
             if ppid in own or (ppid in table and table[ppid]["name"] in exe_names):
                 continue  # helper spawned by another codex process, or by us
             sub = codex_subcommand(args)
             if sub in _CODEX_SKIP_SUBCOMMANDS:
                 continue
-            if sub == "app-server" and IS_LINUX and linux_has_marker(pid):
+            if sub == "app-server" and c["marker"]:
                 continue
             kind = {"exec": "exec", "e": "exec", "app-server": "app", "mcp-server": "mcp",
                     "review": "review", "cloud": "cloud"}.get(sub, "interactive")
@@ -1149,6 +1236,25 @@ class Collector:
                            "detail": None, "since": started, "started": started, "kind": kind,
                            "entry": sub or "tui", "remote": False, "subagents": []})
         return agents, rollout_paths
+
+    def _proc_facts(self, key, now):
+        c = self.procs.get(key)
+        if c is None:
+            pid = key[0]
+            if IS_LINUX:
+                st = linux_stat(pid)
+                try:
+                    cwd = os.readlink("/proc/%d/cwd" % pid)
+                except OSError:
+                    cwd = None
+                c = {"args": linux_cmdline(pid) or [], "started": linux_start_epoch(st) if st else None,
+                     "cwd": cwd, "marker": linux_has_marker(pid), "fds_at": -1e9}
+            else:
+                c = {"args": _split_win_cmdline(win_cmdline(pid) or ""), "cwd": None, "marker": False,
+                     "started": filetime_to_epoch(key[1]) if key[1] else None, "fds_at": -1e9}
+            self.procs[key] = c
+        c["seen"] = now
+        return c
 
     def _attach_rollouts(self, agents, fd_paths, now):
         by_pid = {}
@@ -1205,19 +1311,17 @@ class Collector:
         for pid, info in table.items():
             if info["name"] != "claude" or pid in registered:
                 continue
-            args = linux_cmdline(pid) or []
-            if not any(a in ("-p", "--print") for a in args[1:]):
-                continue
             st = linux_stat(pid)
-            if st is None or int(st[1]) in registered:
+            if st is None:
+                continue
+            c = self._proc_facts((pid, st[19]), time.time())
+            if not any(a in ("-p", "--print") for a in c["args"][1:]):
+                continue
+            if int(st[1]) in registered:
                 continue
             if int(st[1]) in table and table[int(st[1])]["name"] == "claude":
                 continue
-            started = linux_start_epoch(st)
-            try:
-                cwd = os.readlink("/proc/%d/cwd" % pid)
-            except OSError:
-                cwd = None
+            started, cwd = c["started"], c["cwd"]
             out.append({"provider": "claude", "id": "claude:pid:%d" % pid, "pid": pid,
                         "name": base_name(cwd) or "claude -p", "title": None, "cwd": cwd,
                         "state": "working", "detail": None, "since": started, "started": started,
@@ -1227,8 +1331,6 @@ class Collector:
     # ---- polling -------------------------------------------------------------------------
 
     def _active(self, provider):
-        if self.hint.get(provider):
-            return True
         return any(a["provider"] == provider and a["state"] in ("working", "waiting") for a in list(self.agents))
 
     def _due(self, provider, now):
@@ -1241,10 +1343,15 @@ class Collector:
                     and claude_login_mtime() != st["login_mtime"]:
                 return now - st["last"] > 10
             return False
+        if provider == "codex" and any(a["provider"] == "codex" for a in list(self.agents)):
+            # your own Codex is running: its logs carry the limits, and a second client starting
+            # up could race it if the CLI refreshes its login at that moment
+            return False
         if st["force"]:
             return now - st["last"] > 10
         busy, idle = self.intervals[provider]
-        interval = busy if self._active(provider) else idle
+        pushed = self.pushed_at[provider]  # the status line / rollouts already keep us current
+        interval = busy if self._active(provider) and not (pushed and now - pushed < busy) else idle
         if now - st["last"] >= interval:
             return True
         store = self.claude if provider == "claude" else self.codex
@@ -1404,7 +1511,10 @@ class Collector:
                     self.codex.apply(rows, False, ts, now)
                     if self.status["codex"]["last_ok"] is None or ts > self.status["codex"]["last_ok"]:
                         self.status["codex"].update(last_ok=ts, source="rollout")
+                self.pushed_at["codex"] = max(self.pushed_at["codex"] or 0, ts)
         self._attach_rollouts(codex_agents, fd_paths, now)
+        for key in [k for k, c in self.procs.items() if c["seen"] != now and now - c["seen"] > 5]:
+            del self.procs[key]  # process is gone
         self.agents = claude_agents + codex_agents
         for provider in ("claude", "codex"):
             if self._due(provider, now):
@@ -1482,9 +1592,6 @@ def run_stream(col, control_stdin, exit_when_idle=0):
                         continue
                     if cmd.get("cmd") == "refresh":
                         col.refresh()
-                    elif cmd.get("cmd") == "activity":
-                        col.hint = {"claude": bool(cmd.get("claude")), "codex": bool(cmd.get("codex"))}
-                        col.wake.set()
             except (OSError, ValueError):
                 pass
             os._exit(0)  # the widget went away: so do we
