@@ -626,6 +626,7 @@ class Widget:
         self.drag = None
         self.size = (0, 0)
         self.hwnd = None
+        self.sent_back = False   # behind other windows until 'Bring to front' in the menu
 
         if IS_WIN:
             try:
@@ -745,18 +746,48 @@ class Widget:
             pass
 
     def apply_window_flags(self):
-        self.root.attributes("-topmost", bool(self.settings["topmost"]))
+        self.root.attributes("-topmost", bool(self.settings["topmost"]) and not self.sent_back)
         try:
             self.root.attributes("-alpha", float(self.settings["opacity"]))
         except (tk.TclError, ValueError):
             pass
 
     def keep_on_top(self):
-        if IS_WIN and self.hwnd and self.settings["topmost"]:
+        if IS_WIN and self.hwnd and self.settings["topmost"] and not self.sent_back:
             # HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE: stay above the taskbar
             # without stealing focus
             ctypes.windll.user32.SetWindowPos(wintypes.HWND(self.hwnd), wintypes.HWND(-1),
                                               0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+    # ---- send to back --------------------------------------------------------------------
+
+    def send_back(self):
+        """Let other windows cover the widget. It stays on the desktop, and 'Bring to front' in the
+        menu puts it back on top. The saved 'Always on top' choice is unchanged."""
+        self.sent_back = True
+        self.hide_tip()
+        self.apply_window_flags()
+        if IS_WIN and self.hwnd:
+            # HWND_BOTTOM; Windows keeps the desktop itself below it, so it still shows there
+            ctypes.windll.user32.SetWindowPos(wintypes.HWND(self.hwnd), wintypes.HWND(1),
+                                              0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        else:
+            self.root.lower()
+        log.info("sent to back")
+
+    def bring_front(self):
+        self.sent_back = False
+        self.apply_window_flags()
+        if IS_WIN and self.hwnd:
+            # top of everything without taking focus, then out of the always-on-top band again
+            # if that is switched off
+            user32, hwnd = ctypes.windll.user32, wintypes.HWND(self.hwnd)
+            user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+            if not self.settings["topmost"]:
+                user32.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        else:
+            self.root.lift()
+        log.info("brought to front")
 
     # ---- screen geometry -----------------------------------------------------------------
 
@@ -1377,6 +1408,8 @@ class Widget:
     def toggle(self, key):
         self.settings[key] = not self.settings[key]
         save_settings(self.settings)
+        if key == "topmost":
+            self.sent_back = False
         self.apply_window_flags()
         self.render()
 
@@ -1402,6 +1435,10 @@ class Widget:
             a = row[3]
             m.add_command(label="Open folder: %s" % (a.get("name") or "session"),
                           command=lambda: self.open_folder(a))
+        if self.sent_back:
+            m.add_command(label="Bring to front", command=self.bring_front)
+        else:
+            m.add_command(label="Send to back", command=self.send_back)
         m.add_separator()
         self._vars = {}
         for key, label in (("show_sessions", "Show sessions"), ("hide_idle", "Hide idle sessions"),

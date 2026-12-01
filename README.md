@@ -57,7 +57,7 @@ To start it at login on Windows, right-click the widget and tick **Start with Wi
 | Drag anywhere | Move it. It snaps to screen edges and grows away from the edge it's anchored to |
 | Double-click | Show or hide the session list |
 | Hover a row | See details: exact reset time, pace, when it was last updated, a session's title, folder and subagents |
-| Right-click | Refresh now, hide idle sessions, pace marker, always on top, theme, text size, opacity, start with Windows, open a session's folder, quit |
+| Right-click | Refresh now, send to back / bring to front, hide idle sessions, pace marker, always on top, theme, text size, opacity, start with Windows, open a session's folder, quit |
 
 The theme follows the Windows taskbar (light or dark) unless you pick one.
 
